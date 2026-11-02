@@ -49,8 +49,8 @@ public class MemoryFlightScheduler {
     private String currentSessionId;
 
     // オートスケーリング設定（FlightScheduler と同値）
-    private static final int    MIN_POOL_SIZE           = 16;
-    private static final int    MAX_POOL_SIZE           = 128;
+    private static final int    MIN_POOL_SIZE           = 4;
+    private static final int    MAX_POOL_SIZE           = 32;
     private static final int    SCALE_STEP              = 4;
     private static final double SCALE_UP_THRESHOLD      = 0.9;
     private static final double SCALE_DOWN_THRESHOLD    = 0.5;

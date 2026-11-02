@@ -1,4 +1,6 @@
 package network_manager.worker;
+import shared.config.NullLinkAccessor;
+import shared.config.SimulationContext;
 import shared.redis.RedisConnectionManager;
 import shared.redis.VizStateManager;
 
@@ -9,6 +11,14 @@ import shared.redis.LinkCapacityManager;
 import shared.redis.UAVJobQueue;
 import shared.util.LogManager;
 
+import org.redisson.api.RMap;
+import org.redisson.api.RTopic;
+import org.redisson.api.RedissonClient;
+import org.redisson.api.listener.MessageListener;
+import org.redisson.client.codec.StringCodec;
+
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -184,37 +194,156 @@ public class AsyncUAVWorker {
     }
 
     /**
-     * メインメソッド（別プロセスとして起動時）
+     * メインメソッド（別プロセス/コンテナとして起動時）
+     * Redis Hashからセッション設定を読み取り、SimulationContextを初期化し、
+     * WORKER_COUNT個のワーカースレッドを起動する。
+     * FlightSchedulerはシングルトンとして全ワーカーで共有される。
      */
     public static void main(String[] args) {
-        // ワーカーIDを取得
-        String workerId = System.getenv("WORKER_ID");
-        if (workerId == null || workerId.isEmpty()) {
-            workerId = args.length > 0 ? args[0] : "async-worker-1";
+        // ワーカー数を取得（デフォルト4）
+        int workerCount = 4;
+        String wcEnv = System.getenv("WORKER_COUNT");
+        if (wcEnv != null && !wcEnv.isEmpty()) {
+            try {
+                workerCount = Integer.parseInt(wcEnv);
+            } catch (NumberFormatException e) {
+                // デフォルト値を使用
+            }
         }
 
-        LogManager.getInstance().log("Phase 3b-3: Starting AsyncUAVWorker " + workerId);
+        LogManager.getInstance().log("Phase 3b-3: Starting network-manager (workers=" + workerCount + ")");
 
         try {
             // Redis接続
             RedisConnectionManager.getInstance().connect();
+            RedissonClient redisClient = RedisConnectionManager.getInstance().getClient();
 
-            final AsyncUAVWorker worker = new AsyncUAVWorker(workerId);
+            // SimulationContextをNullLinkAccessorで初期化（worker側ではLink[][]不在）
+            SimulationContext ctx = SimulationContext.getInstance();
+            ctx.setLinkAccessor(new NullLinkAccessor());
+
+            // Redis Hashからセッション設定を読み取り（operatorが書き込むまで待機）
+            String sessionId = waitForSessionConfig(redisClient);
+
+            RMap<String, String> sessionConfig = redisClient.getMap("session:config");
+            String resultDir = sessionConfig.get("resultDir");
+            if (resultDir != null) {
+                ctx.setResultDir(resultDir);
+            }
+            String largeScaleStr = sessionConfig.get("largeScaleMode");
+            if (largeScaleStr != null) {
+                ctx.setLargeScaleMode(Boolean.parseBoolean(largeScaleStr));
+            }
+            String cfStr = sessionConfig.get("compressionFactor");
+            double compressionFactor = cfStr != null ? Double.parseDouble(cfStr) : 1.0;
+
+            // FlightSchedulerにセッション設定を反映（シングルトン、全ワーカーで共有）
+            FlightScheduler scheduler = FlightScheduler.getInstance();
+            scheduler.setSessionId(sessionId);
+            scheduler.setCompressionFactor(compressionFactor);
+            scheduler.resetCounters();
+
+            LogManager.getInstance().log("Phase 3b-3: セッション設定読み取り完了 (sessionId=" + sessionId +
+                ", resultDir=" + resultDir + ", cf=" + compressionFactor + ")");
+
+            // 複数ワーカースレッドを起動
+            final java.util.List<AsyncUAVWorker> workers = new java.util.ArrayList<>();
+            ExecutorService workerExecutor = Executors.newFixedThreadPool(workerCount);
+            for (int i = 0; i < workerCount; i++) {
+                AsyncUAVWorker worker = new AsyncUAVWorker("worker-" + (i + 1));
+                workers.add(worker);
+                workerExecutor.submit(() -> worker.start());
+            }
+            LogManager.getInstance().log("Phase 3b-3: " + workerCount + "ワーカースレッドを起動しました");
+
+            // session:control Pub/Subを購読（SHUTDOWN, 設定変更に対応）
+            RTopic controlTopic = redisClient.getTopic(UAVEventChannels.SESSION_CONTROL, StringCodec.INSTANCE);
+            controlTopic.addListener(String.class, new MessageListener<String>() {
+                @Override
+                public void onMessage(CharSequence channel, String message) {
+                    LogManager.getInstance().log("Phase 3b-3: session:control 受信: " + message);
+                    if (message.startsWith("SHUTDOWN")) {
+                        for (AsyncUAVWorker w : workers) {
+                            w.stop();
+                        }
+                    } else if (message.startsWith("SET_COMPRESSION:")) {
+                        try {
+                            double cf = Double.parseDouble(message.substring("SET_COMPRESSION:".length()));
+                            FlightScheduler.getInstance().setCompressionFactor(cf);
+                            LogManager.getInstance().log("Phase 3b-3: compressionFactor更新: " + cf);
+                        } catch (NumberFormatException e) {
+                            LogManager.getInstance().error("Phase 3b-3: SET_COMPRESSION パース失敗: " + message, e);
+                        }
+                    } else if (message.equals("PAUSE")) {
+                        FlightScheduler.getInstance().setPaused(true);
+                    } else if (message.equals("RESUME")) {
+                        FlightScheduler.getInstance().setPaused(false);
+                    } else if (message.equals("CANCEL_ALL")) {
+                        FlightScheduler.getInstance().cancelAllFlights();
+                    } else if (message.startsWith("START:")) {
+                        // 新セッション開始: セッションIDを更新して再初期化
+                        String newSessionId = message.substring("START:".length());
+                        FlightScheduler.getInstance().setSessionId(newSessionId);
+                        FlightScheduler.getInstance().resetCounters();
+                        // セッション設定を再読み取り
+                        RMap<String, String> config = redisClient.getMap("session:config");
+                        String cf = config.get("compressionFactor");
+                        if (cf != null) {
+                            FlightScheduler.getInstance().setCompressionFactor(Double.parseDouble(cf));
+                        }
+                        LogManager.getInstance().log("Phase 3b-3: 新セッション開始: " + newSessionId);
+                    }
+                }
+            });
 
             // シャットダウンフック
             Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-                LogManager.getInstance().log("Phase 3b-3: Shutdown hook - stopping " + worker.getWorkerId());
-                worker.stop();
+                LogManager.getInstance().log("Phase 3b-3: Shutdown hook - stopping all workers");
+                for (AsyncUAVWorker w : workers) {
+                    w.stop();
+                }
+                workerExecutor.shutdownNow();
                 FlightScheduler.getInstance().shutdown();
                 RedisConnectionManager.getInstance().disconnect();
             }));
 
-            // ワーカー開始
-            worker.start();
+            // 全ワーカースレッドの完了を待機
+            workerExecutor.shutdown();
+            workerExecutor.awaitTermination(Long.MAX_VALUE, TimeUnit.DAYS);
 
         } catch (Exception e) {
             LogManager.getInstance().error("AsyncUAVWorker startup failed", e);
             System.exit(1);
+        }
+    }
+
+    /**
+     * Redis Hashからセッション設定が書き込まれるまで待機する
+     * @param redisClient RedissonClient
+     * @return セッションID
+     */
+    private static String waitForSessionConfig(RedissonClient redisClient) {
+        // SESSION_ID環境変数が設定されている場合はそれを使用
+        String envSessionId = System.getenv("SESSION_ID");
+        if (envSessionId != null && !envSessionId.isEmpty()) {
+            LogManager.getInstance().log("Phase 3b-3: SESSION_ID環境変数を使用: " + envSessionId);
+            return envSessionId;
+        }
+
+        // Redis Hashからセッション設定を待機
+        LogManager.getInstance().log("Phase 3b-3: セッション設定を待機中...");
+        while (true) {
+            try {
+                RMap<String, String> sessionConfig = redisClient.getMap("session:config");
+                String sessionId = sessionConfig.get("sessionId");
+                if (sessionId != null && !sessionId.isEmpty()) {
+                    return sessionId;
+                }
+                Thread.sleep(1000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException("セッション設定待機中に中断されました", e);
+            }
         }
     }
 }

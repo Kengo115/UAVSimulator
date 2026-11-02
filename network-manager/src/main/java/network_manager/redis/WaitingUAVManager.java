@@ -1,6 +1,7 @@
 package network_manager.redis;
 import shared.redis.RedisConnectionManager;
 
+import org.redisson.api.RAtomicLong;
 import org.redisson.api.RDeque;
 import org.redisson.api.RedissonClient;
 import shared.item.UAVJob;
@@ -17,7 +18,10 @@ import shared.util.LogManager;
  */
 public class WaitingUAVManager {
 
+    private static final String TOTAL_WAITING_COUNTER_KEY = "counter:waiting:link:total";
+
     private RedissonClient client;
+    private RAtomicLong totalWaitingCounter;
 
     /**
      * コンストラクタ
@@ -25,9 +29,11 @@ public class WaitingUAVManager {
     public WaitingUAVManager() {
         try {
             this.client = RedisConnectionManager.getInstance().getClient();
+            this.totalWaitingCounter = client.getAtomicLong(TOTAL_WAITING_COUNTER_KEY);
         } catch (IllegalStateException e) {
             LogManager.getInstance().log("WaitingUAVManager: Redis未接続状態で初期化");
             this.client = null;
+            this.totalWaitingCounter = null;
         }
     }
 
@@ -48,6 +54,7 @@ public class WaitingUAVManager {
         String key = UAVEventChannels.getWaitingQueueKey(fromNode, toNode);
         RDeque<UAVJob> queue = client.getDeque(key);
         queue.addLast(job);
+        if (totalWaitingCounter != null) totalWaitingCounter.incrementAndGet();
 
         int[] normalized = UAVEventChannels.normalizeLink(fromNode, toNode);
         LogManager.getInstance().log(
@@ -75,6 +82,7 @@ public class WaitingUAVManager {
         UAVJob job = queue.pollFirst();
 
         if (job != null) {
+            if (totalWaitingCounter != null) totalWaitingCounter.decrementAndGet();
             int[] normalized = UAVEventChannels.normalizeLink(fromNode, toNode);
             LogManager.getInstance().log(
                 "Phase 8-Fix: client" + job.getClientId() + " UAV" + job.getUavId() + " を待機キュー (link " +
@@ -135,6 +143,7 @@ public class WaitingUAVManager {
         RDeque<UAVJob> queue = client.getDeque(key);
         int count = queue.size();
         queue.clear();
+        if (totalWaitingCounter != null && count > 0) totalWaitingCounter.addAndGet(-count);
 
         int[] normalized = UAVEventChannels.normalizeLink(fromNode, toNode);
         LogManager.getInstance().log(
@@ -152,6 +161,7 @@ public class WaitingUAVManager {
         }
 
         long deletedCount = client.getKeys().deleteByPattern(UAVEventChannels.WAITING_QUEUE_PREFIX + "*");
+        if (totalWaitingCounter != null) totalWaitingCounter.set(0);
         LogManager.getInstance().log(
             "Phase 3b-2d: 全待機キューをクリア (削除キー数=" + deletedCount + ")"
         );
@@ -164,21 +174,10 @@ public class WaitingUAVManager {
      * @return 全リンクで待機中のUAV総数
      */
     public int getTotalWaitingCount() {
-        if (client == null) {
+        if (totalWaitingCounter == null) {
             return 0;
         }
-
-        int total = 0;
-        try {
-            Iterable<String> keys = client.getKeys().getKeysByPattern(UAVEventChannels.WAITING_QUEUE_PREFIX + "*");
-            for (String key : keys) {
-                RDeque<UAVJob> queue = client.getDeque(key);
-                total += queue.size();
-            }
-        } catch (Exception e) {
-            LogManager.getInstance().error("getTotalWaitingCount エラー", e);
-        }
-        return total;
+        return (int) totalWaitingCounter.get();
     }
 
     /**

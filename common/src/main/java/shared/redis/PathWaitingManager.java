@@ -2,6 +2,7 @@ package shared.redis;
 
 import shared.item.UAVJob;
 
+import org.redisson.api.RAtomicLong;
 import org.redisson.api.RDeque;
 import org.redisson.api.RedissonClient;
 import shared.util.LogManager;
@@ -20,8 +21,10 @@ public class PathWaitingManager {
 
     /** Redis key prefix for path-waiting queues (same value as PATH_WAITING_QUEUE_PREFIX) */
     private static final String PATH_WAITING_QUEUE_PREFIX = "waiting:path:";
+    private static final String TOTAL_PATH_WAITING_COUNTER_KEY = "counter:waiting:path:total";
 
     private RedissonClient client;
+    private RAtomicLong totalPathWaitingCounter;
 
     /**
      * コンストラクタ
@@ -29,9 +32,11 @@ public class PathWaitingManager {
     public PathWaitingManager() {
         try {
             this.client = RedisConnectionManager.getInstance().getClient();
+            this.totalPathWaitingCounter = client.getAtomicLong(TOTAL_PATH_WAITING_COUNTER_KEY);
         } catch (IllegalStateException e) {
             LogManager.getInstance().log("PathWaitingManager: Redis未接続状態で初期化");
             this.client = null;
+            this.totalPathWaitingCounter = null;
         }
     }
 
@@ -50,6 +55,7 @@ public class PathWaitingManager {
         String key = PATH_WAITING_QUEUE_PREFIX + clientId;
         RDeque<UAVJob> queue = client.getDeque(key);
         queue.addLast(job);
+        if (totalPathWaitingCounter != null) totalPathWaitingCounter.incrementAndGet();
 
         // 可視化: PRE_WAIT（経路割り当て待ち）として記録
         VizStateManager.getInstance().reportPreWait(job.getUavId(), clientId, job.getSourceBeaconId());
@@ -78,6 +84,7 @@ public class PathWaitingManager {
         UAVJob job = queue.pollFirst();
 
         if (job != null) {
+            if (totalPathWaitingCounter != null) totalPathWaitingCounter.decrementAndGet();
             LogManager.getInstance().log(
                 "Phase 4 [経路待ち取出]: client" + clientId + " UAV" + job.getUavId() +
                 " を経路待ちキューから取り出し (残り待機数=" + queue.size() + ")"
@@ -133,6 +140,7 @@ public class PathWaitingManager {
         RDeque<UAVJob> queue = client.getDeque(key);
         int count = queue.size();
         queue.clear();
+        if (totalPathWaitingCounter != null && count > 0) totalPathWaitingCounter.addAndGet(-count);
 
         LogManager.getInstance().log(
             "Phase 4: client" + clientId + " の経路待ちキューをクリア (削除数=" + count + ")"
@@ -149,6 +157,7 @@ public class PathWaitingManager {
         }
 
         long deletedCount = client.getKeys().deleteByPattern(PATH_WAITING_QUEUE_PREFIX + "*");
+        if (totalPathWaitingCounter != null) totalPathWaitingCounter.set(0);
         LogManager.getInstance().log(
             "Phase 4: 全経路待ちキューをクリア (削除キー数=" + deletedCount + ")"
         );
@@ -161,21 +170,10 @@ public class PathWaitingManager {
      * @return 全クライアントで経路待ち中のUAV総数
      */
     public int getTotalWaitingCount() {
-        if (client == null) {
+        if (totalPathWaitingCounter == null) {
             return 0;
         }
-
-        int total = 0;
-        try {
-            Iterable<String> keys = client.getKeys().getKeysByPattern(PATH_WAITING_QUEUE_PREFIX + "*");
-            for (String key : keys) {
-                RDeque<UAVJob> queue = client.getDeque(key);
-                total += queue.size();
-            }
-        } catch (Exception e) {
-            LogManager.getInstance().error("PathWaitingManager.getTotalWaitingCount エラー", e);
-        }
-        return total;
+        return (int) totalPathWaitingCounter.get();
     }
 
     /**

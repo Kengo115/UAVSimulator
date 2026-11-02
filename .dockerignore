@@ -1,0 +1,49 @@
+# Large data/result directories
+src/result
+src/log
+**/result/
+**/log/
+operator/src/main/java/operator/result
+network-manager/src/main/java/network_manager/result
+
+# VCS
+.git
+.gitignore
+
+# Documentation
+*.md
+docs
+docs/
+
+# Scripts and tools
+scripts
+scripts/
+.venv
+.venv/
+__pycache__
+*.pyc
+
+# Build artifacts
+**/target
+**/target/
+output
+output/
+
+# IDE
+.idea
+.idea/
+*.iml
+
+# Runtime files
+*.pid
+.sim_*.pid
+redis-data
+
+# Misc
+node_modules
+diagram.puml
+UAVSimulator_ClassDiagram.svg
+redis.conf
+out
+tex
+tmp

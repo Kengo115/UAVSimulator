@@ -25,6 +25,25 @@ public final class UAVEventChannels {
     public static final String COMPLETION = "uav:completed";
 
     /**
+     * リンク状態イベントチャンネル
+     * Worker → Operator
+     * リンクのENTER/EXIT/WAIT_START/WAIT_ENDイベントを発行
+     */
+    public static final String LINK_STATUS_EVENTS = "link:status:events";
+
+    /**
+     * セッション制御チャンネル
+     * Operator → Worker
+     * SHUTDOWN, 設定変更（compressionFactor等）を通知
+     */
+    public static final String SESSION_CONTROL = "session:control";
+
+    /**
+     * セッション設定用 Redis Hash キー
+     */
+    public static final String SESSION_CONFIG = "session:config";
+
+    /**
      * 待機キューのキープレフィックス（容量待ち）
      * 形式: waiting:link:{fromNode}:{toNode}
      * 例: waiting:link:0:1

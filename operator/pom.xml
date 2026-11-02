@@ -20,6 +20,9 @@
             <groupId>com.uav.simulator</groupId>
             <artifactId>uav-common</artifactId>
         </dependency>
+        <!-- network-manager: operator本体コードはRedis経由で通信するため実行時依存なし。
+             テストコード(test/)がnetwork_managerクラスを直接参照しているため残す。
+             コンテナ化ではoperator JARにnetwork-managerは含まれない。 -->
         <dependency>
             <groupId>com.uav.simulator</groupId>
             <artifactId>uav-network-manager</artifactId>

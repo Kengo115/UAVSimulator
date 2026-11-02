@@ -28,6 +28,11 @@ import shared.util.MaxFlowSolver;
 import shared.util.ResultOutputManager;
 import network_manager.worker.AsyncUAVWorker;
 
+import org.redisson.api.RMap;
+import org.redisson.api.RTopic;
+import org.redisson.api.RedissonClient;
+import org.redisson.client.codec.StringCodec;
+
 import legacy.eventdriven.EventDrivenMemorySimulator;
 import legacy.eventdriven.MemoryFlightScheduler;
 import legacy.polling.PollingMemorySimulator;
@@ -66,6 +71,13 @@ public class BoundaryController {
     private static ExecutorService workerExecutor;
     private static UAVCompletionListener completionListener;
     private static FlightScheduler flightScheduler;
+    private static LinkStatusEventSubscriber linkStatusSubscriber;
+
+    // コンテナモード: CONTAINER_MODE=true 環境変数で有効化
+    // true → ワーカーは別コンテナで動作（Redis Hash/Pub/Sub経由で通信）
+    // false → 従来の同一JVMモード（FlightScheduler/AsyncUAVWorkerを直接起動）
+    private static final boolean containerMode =
+        "true".equalsIgnoreCase(System.getenv("CONTAINER_MODE"));
 
     // Phase 3b-8: セッションID（古いプロセスからのジョブを無視するため）
     private static String currentSessionId;
@@ -77,7 +89,7 @@ public class BoundaryController {
     // 可視化サーバープロセス（起動した場合のみnon-null）
     private static Process vizServerProcess = null;
 
-    String filePath = "src/result/practice.net";
+    // practice.net パスは routeRequest() 内で動的に生成（コンテナ/ローカル両対応）
 
     private static int trial = 5;
 
@@ -480,62 +492,137 @@ public class BoundaryController {
 
     /**
      * Phase 3b-6: Redisワーカーを初期化する
+     *
+     * containerMode=false (make run): 従来通り同一JVM内でFlightScheduler/AsyncUAVWorkerを起動
+     * containerMode=true  (make docker-run): Redis Hash/Pub/Sub経由で別コンテナのワーカーと通信
      */
     static void initializeRedisWorker() {
         try {
-            // 既存ワーカーを停止（RESET 時の蓄積防止）
-            if (!asyncWorkers.isEmpty()) {
-                LogManager.getInstance().log("Phase 3b-10: 既存ワーカー(" + asyncWorkers.size() + "台)を停止します");
-                for (AsyncUAVWorker worker : asyncWorkers) {
-                    worker.stop();
-                }
+            if (containerMode) {
+                initializeRedisWorkerContainer();
+            } else {
+                initializeRedisWorkerInProcess();
             }
-            if (workerExecutor != null && !workerExecutor.isShutdown()) {
-                workerExecutor.shutdownNow();
-            }
-
-            // Phase 3b-8: セッションIDを生成（古いプロセスからのジョブを無視するため）
-            currentSessionId = UUID.randomUUID().toString().substring(0, 8);
-            LogManager.getInstance().log("Phase 3b-8: 新しいセッションID生成: " + currentSessionId);
-
-            // FlightSchedulerを初期化
-            flightScheduler = FlightScheduler.getInstance();
-            flightScheduler.resetCounters();
-            flightScheduler.setSessionId(currentSessionId);
-
-            // 完了リスナーを開始
-            completionListener = new UAVCompletionListener();
-            completionListener.startListening();
-
-            // Phase 3b-10: AsyncUAVWorker x4をバックグラウンドで起動
-            workerExecutor = Executors.newFixedThreadPool(WORKER_COUNT);
-            asyncWorkers.clear();
-            for (int i = 0; i < WORKER_COUNT; i++) {
-                AsyncUAVWorker worker = new AsyncUAVWorker("async-worker-" + (i + 1));
-                asyncWorkers.add(worker);
-                workerExecutor.submit(() -> worker.start());
-            }
-            LogManager.getInstance().log("Phase 3b-10: " + WORKER_COUNT + "ワーカーを起動しました");
-
-            // ジョブキューをクリア
-            UAVJobQueue jobQueue = new UAVJobQueue();
-            jobQueue.clearQueue();
-
-            // 待機キューをクリア
-            WaitingUAVManager waitingManager = new WaitingUAVManager();
-            waitingManager.clearAll();
-
-            // リンク容量をRedisに初期化
-            initializeLinkCapacities();
-
-            System.out.println("✓ Redisワーカーを起動しました (workers=" + WORKER_COUNT + ", セッションID: " + currentSessionId + ")");
-            LogManager.getInstance().log("Phase 3b-6: Redisワーカー初期化完了");
-
         } catch (Exception e) {
             System.err.println("✗ Redisワーカー初期化失敗。終了します: " + e.getMessage());
             LogManager.getInstance().error("Redisワーカー初期化失敗", e);
             System.exit(1);
         }
+    }
+
+    /**
+     * 従来の同一JVMモード: FlightScheduler/AsyncUAVWorkerを直接起動
+     */
+    private static void initializeRedisWorkerInProcess() {
+        // 既存ワーカーを停止（RESET 時の蓄積防止）
+        if (!asyncWorkers.isEmpty()) {
+            LogManager.getInstance().log("Phase 3b-10: 既存ワーカー(" + asyncWorkers.size() + "台)を停止します");
+            for (AsyncUAVWorker worker : asyncWorkers) {
+                worker.stop();
+            }
+        }
+        if (workerExecutor != null && !workerExecutor.isShutdown()) {
+            workerExecutor.shutdownNow();
+        }
+
+        // Phase 3b-8: セッションIDを生成（古いプロセスからのジョブを無視するため）
+        currentSessionId = UUID.randomUUID().toString().substring(0, 8);
+        LogManager.getInstance().log("Phase 3b-8: 新しいセッションID生成: " + currentSessionId);
+
+        // FlightSchedulerを初期化
+        flightScheduler = FlightScheduler.getInstance();
+        flightScheduler.resetCounters();
+        flightScheduler.setSessionId(currentSessionId);
+
+        // 完了リスナーを開始
+        completionListener = new UAVCompletionListener();
+        completionListener.startListening();
+
+        // LinkStatusEventSubscriberを起動（FlightSchedulerからのPub/Subイベントを受信）
+        if (linkStatusSubscriber != null) {
+            linkStatusSubscriber.stopListening();
+        }
+        linkStatusSubscriber = new LinkStatusEventSubscriber();
+        linkStatusSubscriber.startListening();
+
+        // Phase 3b-10: AsyncUAVWorker x4をバックグラウンドで起動
+        workerExecutor = Executors.newFixedThreadPool(WORKER_COUNT);
+        asyncWorkers.clear();
+        for (int i = 0; i < WORKER_COUNT; i++) {
+            AsyncUAVWorker worker = new AsyncUAVWorker("async-worker-" + (i + 1));
+            asyncWorkers.add(worker);
+            workerExecutor.submit(() -> worker.start());
+        }
+        LogManager.getInstance().log("Phase 3b-10: " + WORKER_COUNT + "ワーカーを起動しました");
+
+        // ジョブキューをクリア
+        UAVJobQueue jobQueue = new UAVJobQueue();
+        jobQueue.clearQueue();
+
+        // 待機キューをクリア
+        WaitingUAVManager waitingManager = new WaitingUAVManager();
+        waitingManager.clearAll();
+
+        // リンク容量をRedisに初期化
+        initializeLinkCapacities();
+
+        System.out.println("✓ Redisワーカーを起動しました (workers=" + WORKER_COUNT + ", セッションID: " + currentSessionId + ")");
+        LogManager.getInstance().log("Phase 3b-6: Redisワーカー初期化完了 (in-process)");
+    }
+
+    /**
+     * コンテナモード: Redis Hash/Pub/Sub経由で別コンテナのワーカーと通信
+     */
+    private static void initializeRedisWorkerContainer() {
+        // 既存のLinkStatusSubscriberを停止
+        if (linkStatusSubscriber != null) {
+            linkStatusSubscriber.stopListening();
+        }
+
+        // Phase 3b-8: セッションIDを生成
+        currentSessionId = UUID.randomUUID().toString().substring(0, 8);
+        LogManager.getInstance().log("Phase 3b-8: 新しいセッションID生成: " + currentSessionId);
+
+        // Redis Hashにセッション設定を書き込み（ワーカーがこれを読んで初期化する）
+        RedissonClient redisClient = RedisConnectionManager.getInstance().getClient();
+        RMap<String, String> sessionConfig = redisClient.getMap("session:config");
+        sessionConfig.put("sessionId", currentSessionId);
+        sessionConfig.put("compressionFactor", "1.0");
+        sessionConfig.put("resultDir", SimulationContext.getInstance().getResultDir());
+        sessionConfig.put("largeScaleMode", String.valueOf(SimulationContext.getInstance().isLargeScaleMode()));
+        sessionConfig.put("status", "RUNNING");
+        LogManager.getInstance().log("Phase 3b-6: セッション設定をRedis Hashに書き込みました");
+
+        // LinkStatusEventSubscriberを起動（workerからのリンク状態イベントを受信）
+        linkStatusSubscriber = new LinkStatusEventSubscriber();
+        linkStatusSubscriber.startListening();
+
+        // ジョブキューをクリア
+        UAVJobQueue jobQueue = new UAVJobQueue();
+        jobQueue.clearQueue();
+
+        // 待機キューをクリア（Redis直接操作）+ カウンタリセット
+        redisClient.getKeys().deleteByPattern("waiting:link:*");
+        redisClient.getKeys().deleteByPattern("waiting:path:*");
+        try {
+            redisClient.getAtomicLong("counter:waiting:link:total").set(0);
+            redisClient.getAtomicLong("counter:waiting:path:total").set(0);
+        } catch (Exception e) {
+            // カウンタキーが未作成の場合は無視
+        }
+
+        // リンク容量をRedisに初期化
+        initializeLinkCapacities();
+
+        // 完了カウンタをリセット
+        shared.redis.UAVCompletedCounter.reset();
+
+        // Pub/Subでワーカーにセッション開始を通知
+        RTopic controlTopic = redisClient.getTopic("session:control", StringCodec.INSTANCE);
+        controlTopic.publish("START:" + currentSessionId);
+
+        System.out.println("✓ Redisセッションを初期化しました (セッションID: " + currentSessionId + ", コンテナモード)");
+        LogManager.getInstance().log("Phase 3b-6: Redisワーカー初期化完了 (container)");
     }
 
     /**
@@ -576,24 +663,39 @@ public class BoundaryController {
      */
     private static void shutdownRedisWorker() {
         try {
-            // Phase 3b-10: 全ワーカーを停止
-            for (AsyncUAVWorker worker : asyncWorkers) {
-                if (worker != null) {
-                    worker.stop();
+            if (containerMode) {
+                // コンテナモード: Pub/Subでワーカーにシャットダウンを通知
+                RedissonClient redisClient = RedisConnectionManager.getInstance().getClient();
+                RTopic controlTopic = redisClient.getTopic("session:control", StringCodec.INSTANCE);
+                controlTopic.publish("SHUTDOWN:" + currentSessionId);
+
+                RMap<String, String> sessionConfig = redisClient.getMap("session:config");
+                sessionConfig.put("status", "STOPPED");
+            } else {
+                // 同一JVMモード: ワーカーを直接停止
+                for (AsyncUAVWorker worker : asyncWorkers) {
+                    if (worker != null) {
+                        worker.stop();
+                    }
                 }
-            }
-            asyncWorkers.clear();
+                asyncWorkers.clear();
 
-            if (workerExecutor != null) {
-                workerExecutor.shutdownNow();
-                workerExecutor.awaitTermination(5, TimeUnit.SECONDS);
+                if (workerExecutor != null) {
+                    workerExecutor.shutdownNow();
+                    workerExecutor.awaitTermination(5, TimeUnit.SECONDS);
+                }
+
+                if (completionListener != null) {
+                    completionListener.stopListening();
+                }
+
+                FlightScheduler.resetInstance();
             }
 
-            if (completionListener != null) {
-                completionListener.stopListening();
+            // LinkStatusEventSubscriberを停止（共通）
+            if (linkStatusSubscriber != null) {
+                linkStatusSubscriber.stopListening();
             }
-
-            FlightScheduler.resetInstance();
 
             LogManager.getInstance().log("Phase 3b-10: " + WORKER_COUNT + "ワーカーをシャットダウンしました");
         } catch (Exception e) {
@@ -613,12 +715,6 @@ public class BoundaryController {
         }
     }
 
-    /**
-     * Phase 3b-6: 完了リスナーを取得する（統計情報用）
-     */
-    public static UAVCompletionListener getCompletionListener() {
-        return completionListener;
-    }
 
     /**
      * Phase 7-7: シミュレーション設定を適用する
@@ -717,7 +813,8 @@ public class BoundaryController {
         String routeOp = "nodeConfigureToPajek";
         try {
             // Pajekファイルにネットワークトポロジーを出力
-            server.nodeConfigureToPajek(filePath, client, beaconCluster);
+            String pajekPath = SimulationContext.getInstance().getResultDir() + "/practice.net";
+            server.nodeConfigureToPajek(pajekPath, client, beaconCluster);
 
             routeOp = "run_" + currentMethod.getName();
             // MemoryMode: メモリシミュレーターに委譲
@@ -851,6 +948,329 @@ public class BoundaryController {
         LogManager.getInstance().log("Phase 5-2: client" + client.getId() + " のルートリクエストを非同期で発行しました");
     }
 
+    // =====================================================================
+    // ベンチマーク bench1: イベント処理スループット計測
+    //
+    // 目的: 事前生成した全イベントを処理し終えるまでのwall-clock時間を計測する。
+    //       ドレイン（飛行中UAVの完了待ち）は行わない。
+    //
+    // 環境変数:
+    //   BENCH_CF     = 圧縮倍率 (5, 10, 50, 100, 1000)
+    //   BENCH_WORKER = ワーカーモード (1=Redis, 2=MemoryPolling, 3=MemoryEvent)
+    // =====================================================================
+    private static void runBenchmark1() throws Exception {
+        BufferedReader benchReader = new BufferedReader(new InputStreamReader(System.in));
+
+        System.out.println("=== ベンチマーク bench1: イベント処理スループット計測 ===");
+        System.out.println("  事前生成した1時間分の全イベントを処理するwall-clock時間を計測します。");
+        System.out.println("  ドレイン（飛行中UAVの完了待ち）は行いません。\n");
+
+        // ワーカーモード選択
+        int workerModeId = 1;
+        if (containerMode) {
+            System.out.println("ワーカーモード: Redis（コンテナモード）");
+        } else {
+            System.out.println("ワーカーモードを選択してください:");
+            System.out.println("  1: Redis");
+            System.out.println("  2: MemoryPolling");
+            System.out.println("  3: MemoryEventDriven");
+            try {
+                String input = benchReader.readLine();
+                if (input != null && !input.trim().isEmpty()) {
+                    workerModeId = Integer.parseInt(input.trim());
+                    if (workerModeId < 1 || workerModeId > 3) workerModeId = 1;
+                }
+            } catch (NumberFormatException e) {
+                System.out.println("無効な入力です。Redisモードを使用します。");
+            }
+        }
+        WorkerMode benchWorkerMode = WorkerMode.fromId(workerModeId);
+
+        // 倍速選択
+        System.out.println("\n倍速を選択してください:");
+        System.out.println("  1: 5倍速    (理論: 720000 ms)");
+        System.out.println("  2: 10倍速   (理論: 360000 ms)");
+        System.out.println("  3: 50倍速   (理論: 72000 ms)");
+        System.out.println("  4: 100倍速  (理論: 36000 ms)");
+        System.out.println("  5: 500倍速  (理論: 7200 ms)");
+        System.out.println("  6: 1000倍速 (理論: 3600 ms)");
+        int cfChoice = 3; // デフォルト: 50倍速
+        try {
+            String input = benchReader.readLine();
+            if (input != null && !input.trim().isEmpty()) {
+                cfChoice = Integer.parseInt(input.trim());
+                if (cfChoice < 1 || cfChoice > 6) cfChoice = 3;
+            }
+        } catch (NumberFormatException e) {
+            System.out.println("無効な入力です。50倍速を使用します。");
+        }
+        final double[] cfValues = {5, 10, 50, 100, 500, 1000};
+        double benchCF = cfValues[cfChoice - 1];
+
+        System.out.println("\n--- 設定確認 ---");
+        System.out.println("  ワーカーモード: " + benchWorkerMode.getName());
+        System.out.println("  圧縮倍率: " + (int) benchCF + "x");
+        System.out.println("  理論wall-clock: " + String.format("%.0f", 3600.0 / benchCF * 1000) + " ms");
+        System.out.println("  コンテナモード: " + containerMode);
+
+        BoundaryController boundaryController = new BoundaryController();
+
+        // ログ無効
+        setLoggingMode(LoggingMode.DISABLED);
+
+        // 大規模モード + koriyamaトポロジ固定
+        setLargeScaleMode(true);
+        String topologyFilePath = "config/topology/koriyama_topology.txt";
+        System.out.println("  トポロジ: " + topologyFilePath);
+
+        TopologyFileReader.TopologyData topologyData =
+            TopologyFileReader.readTopologyFile(topologyFilePath);
+        MaxFlowSolver.computeAll(topologyData, topologyFilePath, true);
+        EffectiveResistanceSolver.compute(topologyData);
+        EffectiveResistanceSolver.outputPLimitFile(
+                MaxFlowSolver.getMaxFlowMatrix(),
+                BisectionalPressureGuidedEPSRouteSearcher.ALPHA,
+                BisectionalPressureGuidedEPSRouteSearcher.BETA,
+                topologyFilePath, true);
+
+        boundaryController.setNodeNum(topologyData.nodeCount);
+        beaconCluster = new BeaconCluster(topologyData);
+        server = new ServerController(beaconCluster, topologyData);
+        server.initializeRouteSearchers();
+        syncSimulationContext();
+        boundaryController.setNetworkTopology();
+
+        // 経路探索手法: Dijkstra固定
+        setRouteSearchMethod(RouteSearchMethod.DIJKSTRA);
+        System.out.println("  経路探索: Dijkstra");
+
+        // ワーカー初期化
+        setWorkerMode(benchWorkerMode);
+        if (currentWorkerMode == WorkerMode.REDIS) {
+            if (!RedisConnectionManager.getInstance().isConnected()) {
+                System.err.println("✗ Redis未接続のため終了します。");
+                System.exit(1);
+            }
+            initializeRedisWorker();
+        } else if (currentWorkerMode == WorkerMode.MEMORY_POLLING) {
+            PollingMemorySimulator.getInstance().initialize(server, clientController, beaconCluster);
+        } else {
+            EventDrivenMemorySimulator.getInstance().initialize(server, clientController, beaconCluster);
+        }
+
+        // 統計的シミュレーション設定（seed=12345, 1時間, λ=5秒, 10機/回）
+        setStatisticalSimulationMode(true);
+        if (!StatisticalSimulationConfig.loadDefault()) {
+            System.out.println("⚠ 設定ファイルの読み込みに失敗しました。デフォルト設定を使用します。");
+        }
+        StatisticalSimulationConfig statConfig = StatisticalSimulationConfig.getInstance();
+
+        // compressionFactor をセット
+        double compressionFactor = benchCF;
+        if (currentWorkerMode == WorkerMode.REDIS) {
+            if (containerMode) {
+                RedissonClient redisClient = RedisConnectionManager.getInstance().getClient();
+                RMap<String, String> sessionConfig = redisClient.getMap("session:config");
+                sessionConfig.put("compressionFactor", String.valueOf(compressionFactor));
+                RTopic controlTopic = redisClient.getTopic("session:control", StringCodec.INSTANCE);
+                controlTopic.publish("SET_COMPRESSION:" + compressionFactor);
+            } else {
+                FlightScheduler.getInstance().setCompressionFactor(compressionFactor);
+            }
+        } else if (currentWorkerMode == WorkerMode.MEMORY_EVENT) {
+            MemoryFlightScheduler.getInstance().setCompressionFactor(compressionFactor);
+        } else if (currentWorkerMode == WorkerMode.MEMORY_POLLING) {
+            PollingMemorySimulator.getInstance().setCompressionFactor(compressionFactor);
+        }
+
+        // StatisticalSimulationController を初期化
+        StatisticalSimulationController statController = StatisticalSimulationController.getInstance();
+        statController.initialize(statConfig, nodeNum, beaconCluster);
+        statController.setCompressionFactor(compressionFactor);
+
+        // LinkStatusRecorder開始
+        LinkStatusRecorder.getInstance().setSnapshotIntervalSeconds(statConfig.getSnapshotIntervalSec());
+        LinkStatusRecorder.getInstance().startSimulation();
+
+        // Redis ドレインカウンターリセット
+        if (currentWorkerMode == WorkerMode.REDIS) {
+            shared.redis.UAVFlightCounter.reset();
+        }
+
+        // パフォーマンスサンプラー開始
+        LogManager.getInstance().initMemoryLog();
+        PerformanceSampler perfSampler = new PerformanceSampler();
+        perfSampler.setDaemon(true);
+        perfSampler.start();
+
+        // コントローラー開始
+        statController.start();
+
+        // スケジュール事前生成
+        List<ClientScheduleLoader.ScheduleEntry> schedule =
+            statController.preGenerateSchedule(statConfig.getDurationSeconds());
+
+        // 非同期ルートリクエストExecutor初期化
+        initializeRouteRequestExecutor();
+
+        System.out.println("  スケジュール: " + schedule.size() + "クライアント, "
+            + statController.getTotalUavCount() + " UAV");
+        System.out.println("\n[bench1] 計測開始...");
+
+        // Redis commandstats (before)
+        java.util.Map<String, long[]> cmdStatsBefore = null;
+        if (benchWorkerMode == WorkerMode.REDIS) {
+            cmdStatsBefore = fetchRedisCommandStats();
+        }
+
+        // === メインループ ===
+        long loopWallClockStart = System.currentTimeMillis();
+        long theoreticalMs = (long)(3600.0 / compressionFactor * 1000);
+
+        if (benchWorkerMode == WorkerMode.MEMORY_POLLING) {
+            // --- MemoryPolling: 3600 tick 完了で終了 ---
+            // スケジュール発行は別スレッドで並行実行
+            final int totalTicks = 3600;
+            Thread scheduleThread = new Thread(() -> {
+                double cumSimSec = 0.0;
+                int count = 0;
+                for (ClientScheduleLoader.ScheduleEntry entry : schedule) {
+                    count++;
+                    cumSimSec += entry.intervalAfterSec;
+                    long targetWallMs = loopWallClockStart
+                        + (long)(cumSimSec * 1000.0 / compressionFactor);
+                    long sleepMs = targetWallMs - System.currentTimeMillis();
+                    if (sleepMs > 1) {
+                        try { Thread.sleep(sleepMs); } catch (InterruptedException e) { return; }
+                    }
+                    Client c = boundaryController.createClientFromSchedule(entry);
+                    synchronized (passedClient) { passedClient.add(c); }
+                    if (count == 1) { clientController.startTimer(); }
+                    final Client cc = c;
+                    boundaryController.routeRequestAsync(cc, () -> {
+                        LogManager.getInstance().log("bench1: client" + cc.getId() + " 経路探索完了");
+                    });
+                }
+            }, "bench1-schedule-feeder");
+            scheduleThread.setDaemon(true);
+            scheduleThread.start();
+
+            // メインスレッド: tickCount >= 3600 を待機
+            long lastLogTick = 0;
+            while (PollingMemorySimulator.getInstance().getTickCount() < totalTicks) {
+                Thread.sleep(10);
+                long currentTick = PollingMemorySimulator.getInstance().getTickCount();
+                if (currentTick - lastLogTick >= 360) {
+                    long elapsedMs = System.currentTimeMillis() - loopWallClockStart;
+                    System.out.printf("[bench1] tick %d/%d (%d ms elapsed)%n",
+                        currentTick, totalTicks, elapsedMs);
+                    lastLogTick = currentTick;
+                }
+            }
+            scheduleThread.interrupt();
+        } else {
+            // --- Redis / MemoryEventDriven: スケジュール全件発行で終了 ---
+            double cumSimSec = 0.0;
+            int loopCount = 0;
+            for (ClientScheduleLoader.ScheduleEntry entry : schedule) {
+                loopCount++;
+                cumSimSec += entry.intervalAfterSec;
+
+                // 壁時計ターゲットまでスリープ
+                long targetWallMs = loopWallClockStart
+                    + (long)(cumSimSec * 1000.0 / compressionFactor);
+                long sleepMs = targetWallMs - System.currentTimeMillis();
+                if (sleepMs > 1) {
+                    Thread.sleep(sleepMs);
+                }
+
+                client = boundaryController.createClientFromSchedule(entry);
+
+                synchronized (passedClient) {
+                    passedClient.add(client);
+                }
+
+                if (loopCount == 1) {
+                    clientController.startTimer();
+                }
+
+                // 非同期ルートリクエスト
+                final Client currentClient = client;
+                boundaryController.routeRequestAsync(client, () -> {
+                    LogManager.getInstance().log("bench1: client" + currentClient.getId() + " 経路探索完了");
+                });
+
+                // 100回ごとに進捗表示
+                if (loopCount % 100 == 0) {
+                    long elapsedMs = System.currentTimeMillis() - loopWallClockStart;
+                    System.out.printf("[bench1] %d/%d (%d ms elapsed, simSec=%.0f)%n",
+                        loopCount, schedule.size(), elapsedMs, cumSimSec);
+                }
+            }
+        }
+
+        long loopElapsedMs = System.currentTimeMillis() - loopWallClockStart;
+
+        // 非同期ルートリクエストExecutorの完了を待機
+        shutdownRouteRequestExecutor();
+
+        long totalElapsedMs = System.currentTimeMillis() - loopWallClockStart;
+
+        // パフォーマンスサンプラー停止
+        perfSampler.running = false;
+
+        // === 結果出力（ドレインはしない） ===
+        System.out.println("\n=== bench1 結果 ===");
+        System.out.println("  圧縮倍率: " + (int) compressionFactor + "x");
+        System.out.println("  ワーカーモード: " + benchWorkerMode.getName());
+        System.out.println("  理論wall-clock: " + theoreticalMs + " ms");
+        System.out.println("  ループ経過: " + loopElapsedMs + " ms");
+        System.out.println("  ループ+非同期完了: " + totalElapsedMs + " ms");
+        System.out.println("  クライアント数: " + schedule.size());
+        System.out.println("  総UAV数: " + statController.getTotalUavCount());
+        System.out.println("  ピークメモリ: " + String.format("%.1f", perfSampler.getPeakMemoryMB()) + " MB");
+
+        // ベンチマークCSV出力
+        String benchCsvPath = RESULT_BASE_DIR + "/bench1_result.csv";
+        boolean isNewFile = !new File(benchCsvPath).exists();
+        try (FileWriter fw = new FileWriter(benchCsvPath, true)) {
+            if (isNewFile) {
+                fw.write("mode,compressionFactor,theoreticalMs,loopElapsedMs,totalElapsedMs,"
+                    + "clients,totalUAVs,peakMemoryMB,avgCpuPercent\n");
+            }
+            fw.write(String.format("%s,%d,%d,%d,%d,%d,%d,%.1f,%.1f\n",
+                benchWorkerMode.getName().replaceAll("[（）]", ""),
+                (int) compressionFactor,
+                theoreticalMs,
+                loopElapsedMs,
+                totalElapsedMs,
+                schedule.size(),
+                statController.getTotalUavCount(),
+                perfSampler.getPeakMemoryMB(),
+                perfSampler.getAvgCpuPercent()));
+        }
+        System.out.println("  結果CSV: " + benchCsvPath);
+
+        // Redis commandstats (after) — 差分出力
+        if (benchWorkerMode == WorkerMode.REDIS && cmdStatsBefore != null) {
+            java.util.Map<String, long[]> cmdStatsAfter = fetchRedisCommandStats();
+            String statsCsvPath = RESULT_BASE_DIR + "/bench1_commandstats_cf" + (int) compressionFactor + ".csv";
+            writeCommandStatsDiff(cmdStatsBefore, cmdStatsAfter, statsCsvPath, statController.getTotalUavCount());
+        }
+
+        // クリーンアップ（ドレインなし）
+        LinkStatusRecorder.getInstance().stopSimulation();
+        if (currentWorkerMode == WorkerMode.REDIS) {
+            shutdownRedisWorker();
+        } else if (currentWorkerMode == WorkerMode.MEMORY_EVENT) {
+            EventDrivenMemorySimulator.getInstance().shutdown();
+        } else if (currentWorkerMode == WorkerMode.MEMORY_POLLING) {
+            PollingMemorySimulator.getInstance().shutdown();
+        }
+
+        System.out.println("\n[bench1] 完了");
+    }
+
     public static void main(String[] args) {
         BoundaryController boundaryController = new BoundaryController();
         BufferedReader reader = new BufferedReader(new InputStreamReader(System.in));
@@ -907,7 +1327,7 @@ public class BoundaryController {
                 syncSimulationContext();
                 boundaryController.setNetworkTopology();
 
-                // Redisワーカー初期化（FlightScheduler・AsyncUAVWorker・リンク容量）
+                // Redisワーカー初期化（セッション設定・リンク容量・LinkStatusSubscriber）
                 if (!RedisConnectionManager.getInstance().isConnected()) {
                     System.err.println("✗ Redis未接続のため終了します。");
                     System.exit(1);
@@ -915,12 +1335,28 @@ public class BoundaryController {
                 initializeRedisWorker();
 
                 // practice.net 出力ディレクトリを作成
-                new java.io.File("src/result").mkdirs();
+                new java.io.File(SimulationContext.getInstance().getResultDir()).mkdirs();
 
                 // デバッグモードコントローラーを起動（内部でブロック）
                 new DebugModeController(boundaryController).start();
             } catch (Exception e) {
                 System.err.println("デバッグモード起動失敗: " + e.getMessage());
+                e.printStackTrace();
+                System.exit(1);
+            }
+            return;
+        }
+
+        // =====================================================================
+        // ベンチマークモード bench1: イベント処理スループット計測
+        // BENCH_MODE=bench1 BENCH_CF=50 BENCH_WORKER=1|2|3 で有効化
+        // =====================================================================
+        String benchMode = System.getenv("BENCH_MODE");
+        if ("bench1".equals(benchMode)) {
+            try {
+                runBenchmark1();
+            } catch (Exception e) {
+                System.err.println("ベンチマーク実行失敗: " + e.getMessage());
                 e.printStackTrace();
                 System.exit(1);
             }
@@ -1117,23 +1553,28 @@ public class BoundaryController {
             }
 
             // ワーカーモードを選択
-            System.out.println("ワーカーモードを選択してください:");
-            System.out.println("1: Redis（現行基準）");
-            System.out.println("2: MemoryPolling（2秒ポーリング方式）");
-            System.out.println("3: MemoryEvent（イベント駆動インメモリ方式）");
-
             int workerModeChoice = 1;
-            try {
-                String input = reader.readLine();
-                if (!input.trim().isEmpty()) {
-                    workerModeChoice = Integer.parseInt(input);
-                    if (workerModeChoice < 1 || workerModeChoice > 3) {
-                        System.out.println("無効な選択です。Redis モードを使用します。");
-                        workerModeChoice = 1;
+            if (containerMode) {
+                // コンテナモード: Redisモード固定（ワーカーは別コンテナ）
+                System.out.println("ワーカーモード: Redis（コンテナモード）");
+            } else {
+                System.out.println("ワーカーモードを選択してください:");
+                System.out.println("1: Redis（現行基準）");
+                System.out.println("2: MemoryPolling（2秒ポーリング方式）");
+                System.out.println("3: MemoryEvent（イベント駆動インメモリ方式）");
+
+                try {
+                    String input = reader.readLine();
+                    if (!input.trim().isEmpty()) {
+                        workerModeChoice = Integer.parseInt(input);
+                        if (workerModeChoice < 1 || workerModeChoice > 3) {
+                            System.out.println("無効な選択です。Redis モードを使用します。");
+                            workerModeChoice = 1;
+                        }
                     }
+                } catch (NumberFormatException e) {
+                    System.out.println("無効な入力です。Redis モードを使用します。");
                 }
-            } catch (NumberFormatException e) {
-                System.out.println("無効な入力です。Redis モードを使用します。");
             }
 
             WorkerMode selectedWorkerMode = WorkerMode.fromId(workerModeChoice);
@@ -1336,7 +1777,17 @@ public class BoundaryController {
 
                 // compressionFactor を各コンポーネントへ伝播
                 if (currentWorkerMode == WorkerMode.REDIS) {
-                    FlightScheduler.getInstance().setCompressionFactor(compressionFactor);
+                    if (containerMode) {
+                        // コンテナモード: Redis Hash更新 + Pub/Subでワーカーに通知
+                        RedissonClient redisClient = RedisConnectionManager.getInstance().getClient();
+                        RMap<String, String> sessionConfig = redisClient.getMap("session:config");
+                        sessionConfig.put("compressionFactor", String.valueOf(compressionFactor));
+                        RTopic controlTopic = redisClient.getTopic("session:control", StringCodec.INSTANCE);
+                        controlTopic.publish("SET_COMPRESSION:" + compressionFactor);
+                    } else {
+                        // 同一JVMモード: 直接呼び出し
+                        FlightScheduler.getInstance().setCompressionFactor(compressionFactor);
+                    }
                 } else if (currentWorkerMode == WorkerMode.MEMORY_EVENT) {
                     MemoryFlightScheduler.getInstance().setCompressionFactor(compressionFactor);
                 } else if (currentWorkerMode == WorkerMode.MEMORY_POLLING) {
@@ -1535,12 +1986,18 @@ public class BoundaryController {
 
                 // ベンチマーク記録
                 double wallClockSec = (System.currentTimeMillis() - wallClockStart) / 1000.0;
-                String benchMode = currentWorkerMode == WorkerMode.REDIS ? "Redis"
+                String benchModeLabel = currentWorkerMode == WorkerMode.REDIS ? "Redis"
                     : currentWorkerMode == WorkerMode.MEMORY_POLLING ? "MemoryPolling"
                     : "MemoryEventDriven";
                 int completedUAVs_actual;
                 if (currentWorkerMode == WorkerMode.REDIS) {
-                    completedUAVs_actual = FlightScheduler.getInstance().getCompletedFlights();
+                    if (containerMode) {
+                        // コンテナモード: 共有アトミックカウンタから完了数を取得
+                        completedUAVs_actual = (int) shared.redis.UAVCompletedCounter.get();
+                    } else {
+                        // 同一JVMモード: 直接取得
+                        completedUAVs_actual = FlightScheduler.getInstance().getCompletedFlights();
+                    }
                 } else if (currentWorkerMode == WorkerMode.MEMORY_EVENT) {
                     completedUAVs_actual = EventDrivenMemorySimulator.getInstance().getCompletedFlights();
                 } else {
@@ -1551,7 +2008,7 @@ public class BoundaryController {
                 }
                 BenchmarkRecorder.record(
                     RESULT_BASE_DIR,
-                    benchMode,
+                    benchModeLabel,
                     compressionFactor,
                     statConfig.getSimulationDurationHours(),
                     loopElapsedSec,
@@ -1930,6 +2387,105 @@ public class BoundaryController {
     // ─────────────────────────────────────────────────────────────────
     // 統計的シミュレーション補助: パフォーマンスサンプラー
     // ─────────────────────────────────────────────────────────────────
+
+    // ─────────────────────────────────────────────────────────────────
+    // Redis INFO commandstats 取得（bench1 用）
+    // ─────────────────────────────────────────────────────────────────
+
+    /**
+     * Redis に直接 TCP 接続し INFO commandstats を取得する。
+     * 戻り値: Map&lt;コマンド名, long[]{calls, usec}&gt;
+     */
+    private static java.util.Map<String, long[]> fetchRedisCommandStats() {
+        java.util.Map<String, long[]> stats = new java.util.LinkedHashMap<>();
+        String redisHost = System.getenv("REDIS_HOST");
+        if (redisHost == null || redisHost.isEmpty()) redisHost = "localhost";
+        int redisPort = 6379;
+        String portEnv = System.getenv("REDIS_PORT");
+        if (portEnv != null && !portEnv.isEmpty()) {
+            try { redisPort = Integer.parseInt(portEnv); } catch (NumberFormatException ignored) {}
+        }
+        try (java.net.Socket sock = new java.net.Socket(redisHost, redisPort)) {
+            sock.setSoTimeout(5000);
+            sock.getOutputStream().write("INFO commandstats\r\n".getBytes());
+            sock.getOutputStream().flush();
+            java.io.BufferedReader br = new java.io.BufferedReader(
+                new java.io.InputStreamReader(sock.getInputStream()));
+            br.readLine(); // $<bytes> bulk header
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (line.isEmpty()) break;
+                if (line.startsWith("#")) continue;
+                // cmdstat_<cmd>:calls=N,usec=N,usec_per_call=N.NN,...
+                if (line.startsWith("cmdstat_")) {
+                    String[] parts = line.split(":");
+                    String cmd = parts[0].substring("cmdstat_".length());
+                    long calls = 0, usec = 0;
+                    for (String kv : parts[1].split(",")) {
+                        String[] pair = kv.split("=");
+                        if ("calls".equals(pair[0])) calls = Long.parseLong(pair[1]);
+                        else if ("usec".equals(pair[0])) usec = Long.parseLong(pair[1]);
+                    }
+                    stats.put(cmd, new long[]{calls, usec});
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("[bench1] Redis commandstats 取得失敗: " + e.getMessage());
+        }
+        return stats;
+    }
+
+    /**
+     * commandstats の before/after 差分を計算して CSV ファイルに出力する。
+     */
+    private static void writeCommandStatsDiff(
+            java.util.Map<String, long[]> before,
+            java.util.Map<String, long[]> after,
+            String outputPath, int totalUAVs) {
+        java.util.Map<String, long[]> diff = new java.util.LinkedHashMap<>();
+        long totalCalls = 0, totalUsec = 0;
+        for (java.util.Map.Entry<String, long[]> e : after.entrySet()) {
+            String cmd = e.getKey();
+            long[] a = e.getValue();
+            long[] b = before.getOrDefault(cmd, new long[]{0, 0});
+            long dCalls = a[0] - b[0];
+            long dUsec  = a[1] - b[1];
+            if (dCalls > 0) {
+                diff.put(cmd, new long[]{dCalls, dUsec});
+                totalCalls += dCalls;
+                totalUsec  += dUsec;
+            }
+        }
+        // calls 降順ソート
+        java.util.List<java.util.Map.Entry<String, long[]>> sorted = new java.util.ArrayList<>(diff.entrySet());
+        sorted.sort((x, y) -> Long.compare(y.getValue()[0], x.getValue()[0]));
+
+        try (FileWriter fw = new FileWriter(outputPath)) {
+            fw.write("command,calls,usec,usec_per_call\n");
+            for (java.util.Map.Entry<String, long[]> e : sorted) {
+                long c = e.getValue()[0], u = e.getValue()[1];
+                fw.write(String.format("%s,%d,%d,%.1f\n", e.getKey(), c, u, c > 0 ? (double) u / c : 0));
+            }
+            fw.write(String.format("TOTAL,%d,%d,%.1f\n", totalCalls, totalUsec,
+                totalCalls > 0 ? (double) totalUsec / totalCalls : 0));
+        } catch (IOException ex) {
+            System.err.println("[bench1] commandstats CSV 書き込み失敗: " + ex.getMessage());
+        }
+
+        // コンソール出力
+        System.out.println("\n  --- Redis commandstats (計測区間) ---");
+        System.out.println("  総コマンド数: " + totalCalls + " (" + String.format("%.1f", (double) totalCalls / totalUAVs) + " cmd/UAV)");
+        System.out.println("  総処理時間: " + totalUsec + " usec (" + String.format("%.1f", totalUsec / 1000.0) + " ms)");
+        System.out.println("  上位コマンド:");
+        int rank = 0;
+        for (java.util.Map.Entry<String, long[]> e : sorted) {
+            if (++rank > 10) break;
+            long c = e.getValue()[0], u = e.getValue()[1];
+            System.out.printf("    %-20s %8d calls  %8d usec  (%.1f usec/call)%n",
+                e.getKey(), c, u, c > 0 ? (double) u / c : 0);
+        }
+        System.out.println("  詳細CSV: " + outputPath);
+    }
 
     /**
      * シミュレーション中の JVM メモリ・CPU を定期サンプリングするスレッド。

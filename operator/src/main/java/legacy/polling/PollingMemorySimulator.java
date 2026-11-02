@@ -304,4 +304,9 @@ public class PollingMemorySimulator {
         return uavQueue.size();
     }
 
+    /** 累計ポーリングtick数 */
+    public long getTickCount() {
+        return scheduler != null ? scheduler.getTickCount() : 0;
+    }
+
 }

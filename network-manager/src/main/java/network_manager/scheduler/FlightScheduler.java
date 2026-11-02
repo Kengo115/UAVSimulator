@@ -10,9 +10,10 @@ import shared.item.UAVJob;
 import org.redisson.api.RMap;
 import org.redisson.api.RTopic;
 import org.redisson.api.RedissonClient;
+import org.redisson.client.codec.StringCodec;
 import network_manager.redis.*;
 import shared.util.Link117DebugLogger;
-import shared.util.LinkStatusRecorder;
+// LinkStatusRecorder is no longer called directly; events are published via Redis Pub/Sub
 import shared.util.LogManager;
 import shared.util.ResultOutputManager;
 
@@ -44,6 +45,7 @@ public class FlightScheduler {
     private RedissonClient client;
     private RTopic linkPassedTopic;
     private RTopic completionTopic;
+    private RTopic linkStatusTopic;
 
     // 統計情報
     private AtomicInteger activeFlights = new AtomicInteger(0);
@@ -59,8 +61,8 @@ public class FlightScheduler {
     private final ConcurrentHashMap<Integer, ConcurrentHashMap<Integer, UAVJob>> activeClientUAVs = new ConcurrentHashMap<>();
 
     // Phase 3b-10: オートスケーリング設定
-    private static final int MIN_POOL_SIZE = 16;
-    private static final int MAX_POOL_SIZE = 128;
+    private static final int MIN_POOL_SIZE = 4;
+    private static final int MAX_POOL_SIZE = 32;
     private static final int SCALE_STEP = 4;
     private static final double SCALE_UP_THRESHOLD = 0.9;    // 90%でスケールアップ
     private static final double SCALE_DOWN_THRESHOLD = 0.5;  // 50%未満でスケールダウン
@@ -127,6 +129,7 @@ public class FlightScheduler {
                 // Pub/Subトピック
                 this.linkPassedTopic = client.getTopic(UAVEventChannels.LINK_PASSED);
                 this.completionTopic = client.getTopic(UAVEventChannels.COMPLETION);
+                this.linkStatusTopic = client.getTopic(UAVEventChannels.LINK_STATUS_EVENTS, StringCodec.INSTANCE);
 
                 // Phase 3b-10: オートスケーリング監視開始
                 startAutoScalingMonitor();
@@ -166,6 +169,7 @@ public class FlightScheduler {
         if (client != null) {
             this.linkPassedTopic = client.getTopic(UAVEventChannels.LINK_PASSED);
             this.completionTopic = client.getTopic(UAVEventChannels.COMPLETION);
+            this.linkStatusTopic = client.getTopic(UAVEventChannels.LINK_STATUS_EVENTS, StringCodec.INSTANCE);
         }
 
         // テストモードでもオートスケーリング有効
@@ -199,7 +203,7 @@ public class FlightScheduler {
         // Phase 7-11: 待機解除時は待機終了を記録
         // 注: getTotalWaitingTime()ではなくgetWaitingStartTime()で「現在待機中か」を判定
         if (job.getWaitingStartTime() > 0) {
-            LinkStatusRecorder.getInstance().onWaitingEnd(fromNode, toNode);
+            publishLinkStatusEvent("WAIT_END", fromNode, toNode);
         }
 
         // Phase 3b-9: 待機中だった場合は待機時間を確定（CF で wall-clock → シミュレーション秒に変換）
@@ -226,8 +230,8 @@ public class FlightScheduler {
         // 飛行中カウント増加
         activeFlights.incrementAndGet();
 
-        // Phase 7-4: リンク進入を記録
-        LinkStatusRecorder.getInstance().onLinkEnter(fromNode, toNode);
+        // Phase 7-4: リンク進入を記録（Redis Pub/Sub経由）
+        publishLinkStatusEvent("ENTER", fromNode, toNode);
 
         LogManager.getInstance().log(
             "Phase 3b-3: client" + job.getClientId() + " UAV" + job.getUavId() + " 飛行開始 " +
@@ -299,8 +303,8 @@ public class FlightScheduler {
         int fromNode = path[linkIndex];
         int toNode = path[linkIndex + 1];
 
-        // Phase 7-4: リンク退出を記録
-        LinkStatusRecorder.getInstance().onLinkExit(fromNode, toNode);
+        // Phase 7-4: リンク退出を記録（Redis Pub/Sub経由）
+        publishLinkStatusEvent("EXIT", fromNode, toNode);
 
         // 1. 経過時間を更新
         double linkDistance = job.getLinkDistance(linkIndex);
@@ -381,8 +385,8 @@ public class FlightScheduler {
         }
 
         // 8. 次のリンク飛行をスケジュール
-        // Phase 7-4: 次リンク進入を記録
-        LinkStatusRecorder.getInstance().onLinkEnter(nextFrom, nextTo);
+        // Phase 7-4: 次リンク進入を記録（Redis Pub/Sub経由）
+        publishLinkStatusEvent("ENTER", nextFrom, nextTo);
 
         job.setCurrentLinkStartTime(System.currentTimeMillis());
 
@@ -413,8 +417,8 @@ public class FlightScheduler {
         // Phase 3b-9: 待機開始時刻を記録
         job.startWaiting();
 
-        // Phase 7-4: 待機開始を記録
-        LinkStatusRecorder.getInstance().onWaitingStart(fromNode, toNode);
+        // Phase 7-4: 待機開始を記録（Redis Pub/Sub経由）
+        publishLinkStatusEvent("WAIT_START", fromNode, toNode);
 
         // 待機キューに登録
         long ioT0 = System.nanoTime();
@@ -469,6 +473,7 @@ public class FlightScheduler {
         activeFlights.decrementAndGet();
         int completed = completedFlights.incrementAndGet();
         shared.redis.UAVFlightCounter.decrement();
+        shared.redis.UAVCompletedCounter.increment();
 
         // Phase 5: 時間情報を取得
         double realFlightTime = job.getElapsedFlightTime();       // 純粋な飛行時間
@@ -502,9 +507,8 @@ public class FlightScheduler {
         // Phase 4: 事業者の時間計測（UAV完了通知）
         ClientTimeManager.getInstance().onUAVCompleted(job.getClientId());
 
-        // Phase 7-11: 飛行状況を Redis Hash に更新し、全完了チェック
-        updateFlightStatusToRedis();
-        isAllFlightsCompleted();
+        // Phase 7-11: 飛行状況を Redis Hash に更新し、全完了チェック（カウント取得を1回に統合）
+        updateFlightStatusAndCheckCompletion();
 
         // Phase 12-Fix: activeClientUAVsから削除
         ConcurrentHashMap<Integer, UAVJob> clientUAVMap = activeClientUAVs.get(job.getClientId());
@@ -564,6 +568,25 @@ public class FlightScheduler {
         );
 
         completionTopic.publish(event);
+    }
+
+    /**
+     * リンク状態イベントをRedis Pub/Sub経由で送信
+     * operator側のLinkStatusEventSubscriberが受信してLinkStatusRecorderを呼び出す
+     *
+     * @param eventType イベント種別（ENTER, EXIT, WAIT_START, WAIT_END）
+     * @param fromNode 始点ノード
+     * @param toNode 終点ノード
+     */
+    private void publishLinkStatusEvent(String eventType, int fromNode, int toNode) {
+        if (linkStatusTopic == null) return;
+        try {
+            // メッセージ形式: "EVENT_TYPE:fromNode:toNode"
+            String message = eventType + ":" + fromNode + ":" + toNode;
+            linkStatusTopic.publish(message);
+        } catch (Exception e) {
+            LogManager.getInstance().error("LinkStatusEvent publish error: " + eventType + " " + fromNode + "->" + toNode, e);
+        }
     }
 
     /**
@@ -933,19 +956,42 @@ public class FlightScheduler {
     }
 
     /**
-     * Phase 7-11: 飛行状況を Redis Hash に書き込む
-     * PhaseController が参照するステータス情報
+     * Phase 7-11: 飛行状況を Redis Hash に書き込み、全完了チェックを一括で行う。
+     * getTotalWaitingCount() の呼び出しを1回に統合（SCAN→カウンタ最適化後も無駄な呼び出しを排除）。
      */
-    private void updateFlightStatusToRedis() {
-        if (client == null || currentSessionId == null) return;
-        try {
-            RMap<String, Integer> statusMap = client.getMap("flight:status:" + currentSessionId);
-            statusMap.put("flying",      activeFlights.get());
-            statusMap.put("waiting",     waitingManager.getTotalWaitingCount());
-            statusMap.put("pathWaiting", pathWaitingManager != null ? pathWaitingManager.getTotalWaitingCount() : 0);
-            statusMap.put("completed",   completedFlights.get());
-        } catch (Exception e) {
-            LogManager.getInstance().error("Phase 7-11: flight:status 更新エラー", e);
+    private void updateFlightStatusAndCheckCompletion() {
+        int flying = activeFlights.get();
+        int waiting = waitingManager.getTotalWaitingCount();
+        int pathWaiting = pathWaitingManager != null ? pathWaitingManager.getTotalWaitingCount() : 0;
+        int completed = completedFlights.get();
+
+        // Redis Hash に書き込み
+        if (client != null && currentSessionId != null) {
+            try {
+                RMap<String, Integer> statusMap = client.getMap("flight:status:" + currentSessionId);
+                statusMap.put("flying",      flying);
+                statusMap.put("waiting",     waiting);
+                statusMap.put("pathWaiting", pathWaiting);
+                statusMap.put("completed",   completed);
+            } catch (Exception e) {
+                LogManager.getInstance().error("Phase 7-11: flight:status 更新エラー", e);
+            }
+        }
+
+        // 全完了チェック
+        if (flying == 0 && waiting == 0 && pathWaiting == 0) {
+            LogManager.getInstance().log(String.format(
+                "Phase 7-11: 全UAV飛行完了確認 (飛行中=%d, 待機中=%d, 経路待ち=%d, 完了済み=%d)",
+                flying, waiting, pathWaiting, completed
+            ));
+            if (client != null && currentSessionId != null) {
+                try {
+                    RTopic topic = client.getTopic("flight:all_completed");
+                    topic.publish(currentSessionId);
+                } catch (Exception e) {
+                    LogManager.getInstance().error("Phase 7-11: flight:all_completed 送信エラー", e);
+                }
+            }
         }
     }
 
