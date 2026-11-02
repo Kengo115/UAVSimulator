@@ -66,6 +66,19 @@ public class MemoryPathWaitingManager {
         return totalCount.get();
     }
 
+    /**
+     * 経路待ちエントリ（clientId → 待機数）を返す。空のクライアントは含まない。診断用。
+     */
+    public synchronized java.util.Map<Integer, Integer> getWaitingEntries() {
+        java.util.Map<Integer, Integer> result = new java.util.HashMap<>();
+        for (java.util.Map.Entry<Integer, Deque<UAVJob>> entry : queues.entrySet()) {
+            if (!entry.getValue().isEmpty()) {
+                result.put(entry.getKey(), entry.getValue().size());
+            }
+        }
+        return result;
+    }
+
     /** 全キューをクリアする */
     public synchronized void clearAll() {
         queues.clear();

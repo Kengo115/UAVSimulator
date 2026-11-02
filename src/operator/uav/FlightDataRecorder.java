@@ -117,8 +117,11 @@ public class FlightDataRecorder {
      * @param clientController クライアントコントローラー
      * @param uav UAV
      * @param totalPathDistance 総経路距離
+     * @param compressionFactor 時間圧縮倍率。UAVFlightTimer は wall-clock ベースのため、
+     *                          シミュレーション秒に変換するために乗算する（CF=1 なら変化なし）。
      */
-    public static void saveFlightData(ClientController clientController, Uav uav, double totalPathDistance) {
+    public static void saveFlightData(ClientController clientController, Uav uav,
+                                      double totalPathDistance, double compressionFactor) {
         // ファイルに保存
         String dirPath = getDirectoryPath("time");
         String filePath = dirPath + "/flight_times.csv";
@@ -128,14 +131,10 @@ public class FlightDataRecorder {
             dir1.mkdirs();
         }
 
-        long UAV_flightTime = uav.getFlightTime();
-        long UAV_waitingTime = uav.getWaitingTime();
-        long UAV_totalTime = UAV_flightTime + UAV_waitingTime;
-
-        // UAVFlightTimer.getFlightTime() / getWaitingTime() はすでに秒単位を返す
-        double realFlightTimeSeconds = (double) UAV_flightTime;
-        double waitingTimeSeconds = (double) UAV_waitingTime;
-        double totalTimeSeconds = (double) UAV_totalTime;
+        // UAVFlightTimer は wall-clock ベース → compressionFactor でシミュレーション秒に変換
+        double realFlightTimeSeconds = uav.getFlightTime() * compressionFactor;
+        double waitingTimeSeconds    = uav.getWaitingTime() * compressionFactor;
+        double totalTimeSeconds      = realFlightTimeSeconds + waitingTimeSeconds;
         double pathWaitTime = 0.0;
         double flightStayingTime = 0.0;
 
@@ -159,7 +158,7 @@ public class FlightDataRecorder {
         }
 
         // Phase 2: Redisに保存
-        saveFlightDataToRedis(clientController, uav, totalPathDistance);
+        saveFlightDataToRedis(clientController, uav, totalPathDistance, compressionFactor);
     }
 
     /**
@@ -168,7 +167,8 @@ public class FlightDataRecorder {
      * @param uav UAV
      * @param totalPathDistance 総経路距離
      */
-    private static void saveFlightDataToRedis(ClientController clientController, Uav uav, double totalPathDistance) {
+    private static void saveFlightDataToRedis(ClientController clientController, Uav uav,
+                                               double totalPathDistance, double compressionFactor) {
         if (!redisEnabled) {
             return;
         }
@@ -178,9 +178,9 @@ public class FlightDataRecorder {
             RMap<String, Object> map = client.getMap(key);
 
             long flightTime = clientController.getFlightTime();
-            long UAV_flightTime = uav.getFlightTime();
-            long UAV_waitingTime = uav.getWaitingTime();
-            long UAV_totalTime = UAV_flightTime + UAV_waitingTime;
+            double UAV_flightTime  = uav.getFlightTime()  * compressionFactor;
+            double UAV_waitingTime = uav.getWaitingTime() * compressionFactor;
+            double UAV_totalTime   = UAV_flightTime + UAV_waitingTime;
             String pathString = Arrays.stream(uav.getPath()).mapToObj(String::valueOf).collect(Collectors.joining("-"));
 
             map.put("sourceBeaconId", uav.getSource().getId());

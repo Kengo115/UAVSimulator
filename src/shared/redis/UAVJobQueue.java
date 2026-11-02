@@ -58,6 +58,7 @@ public class UAVJobQueue {
         try {
             boolean added = queue.offer(job);
             if (added) {
+                UAVFlightCounter.increment();
                 LogManager.getInstance().log("Phase 3b: ジョブ投入成功 - client" + job.getClientId() + " UAV" + job.getUavId());
             } else {
                 LogManager.getInstance().log("Phase 3b: ジョブ投入失敗 - client" + job.getClientId() + " UAV" + job.getUavId());

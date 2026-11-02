@@ -4,6 +4,7 @@ import shared.item.UAVJob;
 
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Option B (イベント駆動インメモリ方式) ジョブキュー
@@ -17,6 +18,12 @@ public class MemoryJobQueue {
     private static MemoryJobQueue instance;
 
     private final LinkedBlockingQueue<UAVJob> queue = new LinkedBlockingQueue<>();
+
+    /**
+     * ワーカーが dequeue したが startFlight/enqueue がまだ完了していないジョブ数。
+     * drain の競合（dequeue後・active++前の窓）を埋めるためのカウンタ。
+     */
+    private final AtomicInteger processingCount = new AtomicInteger(0);
 
     private MemoryJobQueue() {}
 
@@ -53,11 +60,26 @@ public class MemoryJobQueue {
      * @return UAVJob または null（タイムアウト）
      */
     public UAVJob dequeueJob(long timeout, TimeUnit unit) throws InterruptedException {
-        return queue.poll(timeout, unit);
+        UAVJob job = queue.poll(timeout, unit);
+        if (job != null) processingCount.incrementAndGet();
+        return job;
+    }
+
+    /**
+     * ワーカーがジョブの処理（startFlight or waitingEnqueue）を完了したことを通知する。
+     * MemoryUAVWorker.processJob() の finally ブロックから呼ぶ。
+     */
+    public void markJobProcessed() {
+        processingCount.decrementAndGet();
     }
 
     /** 現在のキューサイズ */
     public int getQueueSize() {
         return queue.size();
+    }
+
+    /** dequeue 済みだがまだ処理中のジョブ数 */
+    public int getProcessingCount() {
+        return processingCount.get();
     }
 }

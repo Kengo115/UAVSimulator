@@ -50,7 +50,7 @@ public class MemoryFlightScheduler {
 
     // オートスケーリング設定（FlightScheduler と同値）
     private static final int    MIN_POOL_SIZE           = 16;
-    private static final int    MAX_POOL_SIZE           = 32;
+    private static final int    MAX_POOL_SIZE           = 128;
     private static final int    SCALE_STEP              = 4;
     private static final double SCALE_UP_THRESHOLD      = 0.9;
     private static final double SCALE_DOWN_THRESHOLD    = 0.5;
@@ -59,6 +59,9 @@ public class MemoryFlightScheduler {
 
     private ScheduledExecutorService monitorExecutor;
     private final AtomicLong lowUsageStartTime = new AtomicLong(0);
+
+    // 時間圧縮倍率（1.0 = 通常速度）
+    private volatile double compressionFactor = 1.0;
 
     // 一時停止フラグ（デバッグ用）
     private final java.util.concurrent.atomic.AtomicBoolean isPaused =
@@ -134,7 +137,7 @@ public class MemoryFlightScheduler {
         if (job.getWaitingStartTime() > 0) {
             LinkStatusRecorder.getInstance().onWaitingEnd(fromNode, toNode);
         }
-        job.endWaiting();
+        job.endWaiting(compressionFactor);
 
         // 最初のホップなら飛行開始マーク + CompletionTracker に通知
         if (linkIndex == 0 && !job.hasStartedFlight()) {
@@ -164,6 +167,22 @@ public class MemoryFlightScheduler {
         return currentSessionId;
     }
 
+    /**
+     * 時間圧縮倍率を設定する。モニタリング間隔も圧縮される。
+     * @param factor 圧縮倍率（1, 10, 50, 100 など）
+     */
+    public void setCompressionFactor(double factor) {
+        this.compressionFactor = factor;
+        // オートスケーリング監視を圧縮間隔で再起動
+        if (monitorExecutor != null && !monitorExecutor.isShutdown()) {
+            monitorExecutor.shutdownNow();
+        }
+        startAutoScalingMonitor();
+        LogManager.getInstance().log(
+            "[EventDrivenMode] MemoryFlightScheduler: compressionFactor 設定 = " + factor);
+        System.out.println("[EventDrivenMode] MemoryFlightScheduler: compressionFactor=" + factor);
+    }
+
     public MemoryPathWaitingManager getPathWaitingManager() {
         return pathWaitingManager;
     }
@@ -179,6 +198,9 @@ public class MemoryFlightScheduler {
         int poolSize = scheduler.getCorePoolSize();
         return poolSize > 0 ? (double) scheduler.getActiveCount() / poolSize : 0.0;
     }
+
+    /** スケジューラの遅延キューに積まれているタスク数（診断用） */
+    public int getQueuedTaskCount() { return scheduler.getQueue().size(); }
 
     public void resetCounters() {
         activeFlights.set(0);
@@ -203,7 +225,7 @@ public class MemoryFlightScheduler {
         double distance       = job.getLinkDistance(linkIndex);
         double speed          = job.getSpeed();
         double flightTimeSec  = distance / speed;
-        long   flightTimeMs   = (long)(flightTimeSec * 1000);
+        long   flightTimeMs   = Math.max(1L, (long)(flightTimeSec * 1000 / compressionFactor));
 
         int[] path      = job.getPath();
         int fromNode    = path[linkIndex];
@@ -255,19 +277,24 @@ public class MemoryFlightScheduler {
             processFirstHopPathCopy(job);
         }
 
-        // 待機 UAV チェック（MemoryWaitingManager は正規化キーを使用）
-        boolean hasWaiting = waitingManager.hasWaitingUAV(fromNode, toNode);
-        if (hasWaiting) {
-            UAVJob waitingJob = waitingManager.dequeue(fromNode, toNode);
-            if (waitingJob != null) {
-                startFlight(waitingJob);
-                LogManager.getInstance().log(
-                    "[EventDrivenMode] 待機 client" + waitingJob.getClientId()
-                    + " UAV" + waitingJob.getUavId()
-                    + " を直接飛行開始（容量変化なし）(link " + fromNode + "-" + toNode + ")");
+        // TOCTOU 競合修正:
+        // Worker の tryConsumeCapacity(失敗) と enqueue の間に
+        // ここの dequeue(null) → recoverCapacity が割り込むと job が孤立する。
+        // リンク単位ロックで dequeue と recoverCapacity をアトミック化して防ぐ。
+        // startFlight はロック外で呼ぶ（ロック保持中に重い処理を行わない）。
+        UAVJob waitingJob;
+        synchronized (capacityManager.getLinkLock(fromNode, toNode)) {
+            waitingJob = waitingManager.dequeue(fromNode, toNode);
+            if (waitingJob == null) {
+                capacityManager.recoverCapacity(fromNode, toNode);
             }
-        } else {
-            capacityManager.recoverCapacity(fromNode, toNode);
+        }
+        if (waitingJob != null) {
+            startFlight(waitingJob);
+            LogManager.getInstance().log(
+                "[EventDrivenMode] 待機 client" + waitingJob.getClientId()
+                + " UAV" + waitingJob.getUavId()
+                + " を直接飛行開始（容量変化なし）(link " + fromNode + "-" + toNode + ")");
         }
 
         // 最終リンク判定
@@ -277,11 +304,34 @@ public class MemoryFlightScheduler {
         }
 
         // 次リンクの容量チェック
+        // TOCTOU 競合修正: tryConsumeCapacity(失敗) と enqueue の間に
+        // 別スレッドの dequeue(null) → recoverCapacity が割り込まないよう
+        // リンク単位ロックでアトミック化する。
         int nextFrom = path[linkIndex + 1];
         int nextTo   = path[linkIndex + 2];
 
-        if (!capacityManager.tryConsumeCapacity(nextFrom, nextTo)) {
-            onMidFlightWaiting(job, linkIndex + 1, nextFrom, nextTo);
+        boolean nextAcquired;
+        synchronized (capacityManager.getLinkLock(nextFrom, nextTo)) {
+            nextAcquired = capacityManager.tryConsumeCapacity(nextFrom, nextTo);
+            if (!nextAcquired) {
+                // 途中待機: enqueue はロック内で行うことが必須
+                job.setCurrentPathIndex(linkIndex + 1);
+                job.startWaiting();
+                waitingManager.enqueue(nextFrom, nextTo, job);
+            }
+        }
+
+        if (!nextAcquired) {
+            // ロック外でログ・状態更新（非クリティカル処理）
+            LinkStatusRecorder.getInstance().onWaitingStart(nextFrom, nextTo);
+            int waitingCount = waitingManager.getWaitingCount(nextFrom, nextTo);
+            activeFlights.decrementAndGet();
+            LogManager.getInstance().log(
+                "[EventDrivenMode] client" + job.getClientId() + " UAV" + job.getUavId()
+                + " 途中待機 (link " + nextFrom + "→" + nextTo
+                + ", linkIndex=" + (linkIndex + 1) + ", 待機数=" + waitingCount + ")");
+            System.out.printf("[EventDrivenMode] client%d UAV%d 途中待機 (link %d→%d, 待機数=%d)%n",
+                job.getClientId(), job.getUavId(), nextFrom, nextTo, waitingCount);
             return;
         }
 
@@ -290,23 +340,6 @@ public class MemoryFlightScheduler {
         job.setCurrentLinkStartTime(System.currentTimeMillis());
 
         scheduleNextLink(job, linkIndex + 1);
-    }
-
-    private void onMidFlightWaiting(UAVJob job, int waitingLinkIndex, int fromNode, int toNode) {
-        job.setCurrentPathIndex(waitingLinkIndex);
-        job.startWaiting();
-        LinkStatusRecorder.getInstance().onWaitingStart(fromNode, toNode);
-        waitingManager.enqueue(fromNode, toNode, job);
-
-        int waitingCount = waitingManager.getWaitingCount(fromNode, toNode);
-        activeFlights.decrementAndGet();
-
-        LogManager.getInstance().log(
-            "[EventDrivenMode] client" + job.getClientId() + " UAV" + job.getUavId()
-            + " 途中待機 (link " + fromNode + "→" + toNode
-            + ", linkIndex=" + waitingLinkIndex + ", 待機数=" + waitingCount + ")");
-        System.out.printf("[EventDrivenMode] client%d UAV%d 途中待機 (link %d→%d, 待機数=%d)%n",
-            job.getClientId(), job.getUavId(), fromNode, toNode, waitingCount);
     }
 
     private void onFlightCompleted(UAVJob job) {
@@ -354,12 +387,13 @@ public class MemoryFlightScheduler {
      */
     private void processFirstHopPathCopy(UAVJob job) {
         int clientId = job.getClientId();
-        if (!pathWaitingManager.hasWaitingUAV(clientId)) return;
+        int beforeCount = pathWaitingManager.getWaitingCount(clientId);
+        if (beforeCount == 0) return;
 
         UAVJob waitingJob = pathWaitingManager.dequeue(clientId);
         if (waitingJob == null) return;
 
-        waitingJob.endPathWaiting();
+        waitingJob.endPathWaiting(compressionFactor);
 
         int[] copiedPath = job.getPath().clone();
         waitingJob.setPath(copiedPath);
@@ -383,10 +417,12 @@ public class MemoryFlightScheduler {
 
         MemoryJobQueue.getInstance().enqueueJob(waitingJob);
 
+        int afterCount = pathWaitingManager.getWaitingCount(clientId);
         LogManager.getInstance().log(
             "[EventDrivenMode] [経路待ち→飛行]: client" + clientId + " UAV" + waitingJob.getUavId()
             + " が経路待ちから飛行開始 (経路コピー元=UAV" + job.getUavId()
-            + ", 残り経路待ち=" + pathWaitingManager.getWaitingCount(clientId) + ")");
+            + ", 解放前=" + beforeCount + "機, 残り=" + afterCount + "機"
+            + (afterCount > 0 ? " ← 次の第1ホップ通過で解放予定" : "") + ")");
     }
 
     private static String formatPath(int[] path) {
@@ -410,10 +446,11 @@ public class MemoryFlightScheduler {
             t.setDaemon(true);
             return t;
         });
+        long monitorIntervalMs = Math.max(100L, (long)(MONITOR_INTERVAL_MS / compressionFactor));
         monitorExecutor.scheduleAtFixedRate(
             this::checkAndScale,
-            MONITOR_INTERVAL_MS,
-            MONITOR_INTERVAL_MS,
+            monitorIntervalMs,
+            monitorIntervalMs,
             TimeUnit.MILLISECONDS
         );
     }

@@ -20,7 +20,10 @@ public class PollingUAVFlightController {
 
     /**
      * 全 UAV の移動を一括処理する。
-     * PollingUAVFlyScheduler から 2 秒ごとに呼び出す。
+     * PollingUAVFlyScheduler から tick ごとに呼び出す。
+     *
+     * @param compressionFactor 時間圧縮倍率。getFlightTime() は wall-clock ベースのため、
+     *                          flightDistance = flightTime × compressionFactor × speed で補正する。
      */
     public static void flyUAV(
             ClientController clientController,
@@ -28,7 +31,8 @@ public class PollingUAVFlightController {
             Queue<Uav> uavQueue,
             Link[][] link,
             BeaconCluster beaconCluster,
-            int node) {
+            int node,
+            double compressionFactor) {
 
         // 飛行中 UAV を処理
         int queueSize = flyingUavQueue.size();
@@ -36,7 +40,17 @@ public class PollingUAVFlightController {
             Uav uav = flyingUavQueue.poll();
             if (uav == null) continue;
 
-            double flightDistance = uav.getFlightTime() * uav.getSpeed();
+            // ミリ秒精度の飛行時間を使用（高CF環境での秒単位切り捨て誤差を防ぐ）
+            // baseFlightDistance: 待機→再開時にタイマーがリセットされるため、
+            //   再開前に通過済みの距離をオフセットとして加算する。
+            // + 1ms 分の距離 epsilon を加算:
+            //   scheduleAtFixedRate は遅延時に次tickを即座に発火するため
+            //   processWaitingUAVs 後の elapsed が 0ms になり得る。
+            //   totalElapsedTime の 1ms 切り捨てで distance_to_node より
+            //   flightDistance が小さくなるのを防ぐ。
+            double flightDistance = uav.getBaseFlightDistance()
+                    + (uav.getFlightTimeMs() / 1000.0) * compressionFactor * uav.getSpeed()
+                    + compressionFactor * uav.getSpeed() * 0.001;
             int[] path = uav.getPath();
 
             // 総経路距離を計算
@@ -50,16 +64,22 @@ public class PollingUAVFlightController {
                 if (uav.isFlying()) {
                     uav.cancelTimer(link, totalPathDistance);
                 }
-                if (uav.getFlyingLink() != null && path.length >= 2) {
-                    int fromNode = path[path.length - 2];
-                    int toNode   = path[path.length - 1];
-                    link[fromNode][toNode].incrementCapacity();
-                    link[toNode][fromNode].incrementCapacity();
-                    LinkStatusRecorder.getInstance().onLinkExit(fromNode, toNode);
+                if (uav.getFlyingLink() != null) {
+                    // flyingLink を path 上で探して解放する。
+                    // 到着時に複数リンクをスキップしている場合でも正しいリンクを解放する。
+                    Link fl = uav.getFlyingLink();
+                    for (int p = 0; p < path.length - 1; p++) {
+                        if (link[path[p]][path[p + 1]] == fl) {
+                            link[path[p]][path[p + 1]].incrementCapacity();
+                            link[path[p + 1]][path[p]].incrementCapacity();
+                            LinkStatusRecorder.getInstance().onLinkExit(path[p], path[p + 1]);
+                            break;
+                        }
+                    }
                 }
                 clientController.getClient(uav.getClientId() - 1)
                         .incrementFinishFlyingCounter();
-                FlightDataRecorder.saveFlightData(clientController, uav, totalPathDistance);
+                FlightDataRecorder.saveFlightData(clientController, uav, totalPathDistance, compressionFactor);
 
                 System.out.println("[PollingMode] UAV" + uav.getId()
                         + " 到着完了 (飛行時間: "
@@ -98,17 +118,24 @@ public class PollingUAVFlightController {
             if (traveledDistance + linkLength >= flightDistance) {
                 // UAV はこのリンク上にいる
                 if (link[startNode][endNode] != uav.getFlyingLink()) {
-                    // 前リンクを即時解放（k=0 かつ flyingLink==null なら初回進入）
-                    if (uav.getFlyingLink() != null && k > 0) {
-                        link[path[k - 1]][path[k]].incrementCapacity();
-                        link[path[k]][path[k - 1]].incrementCapacity();
-                        LinkStatusRecorder.getInstance().onLinkExit(path[k - 1], path[k]);
+                    // 前リンクを即時解放。
+                    // path[k-1]→path[k] ではなく flyingLink を直接探して解放する。
+                    // 高速 UAV が複数リンクを 1 tick でスキップした場合でも
+                    // 正しいリンクの容量を回復できる。
+                    if (uav.getFlyingLink() != null) {
+                        Link fl = uav.getFlyingLink();
+                        for (int p = 0; p < path.length - 1; p++) {
+                            if (link[path[p]][path[p + 1]] == fl) {
+                                link[path[p]][path[p + 1]].incrementCapacity();
+                                link[path[p + 1]][path[p]].incrementCapacity();
+                                LinkStatusRecorder.getInstance().onLinkExit(path[p], path[p + 1]);
+                                break;
+                            }
+                        }
                     }
 
-                    if (link[startNode][endNode].getCapacity() > 0) {
+                    if (Link.tryDecrementBidirectional(link[startNode][endNode], link[endNode][startNode])) {
                         // リンク移行可能: 新リンクを即時確保
-                        link[startNode][endNode].decrementCapacity();
-                        link[endNode][startNode].decrementCapacity();
                         uav.setFlyingLink(link[startNode][endNode]);
                         LinkStatusRecorder.getInstance().onLinkEnter(startNode, endNode);
                         LogManager.getInstance().log(
@@ -172,12 +199,19 @@ public class PollingUAVFlightController {
                 continue;
             }
 
-            if (link[startNode][nextNode].getCapacity() > 0) {
+            if (Link.tryDecrementBidirectional(link[startNode][nextNode], link[nextNode][startNode])) {
                 // 容量回復 → リンクを即時確保して飛行再開
                 if (uav.isWaiting()) uav.stopWaitingTimer();
                 LinkStatusRecorder.getInstance().onWaitingEnd(startNode, nextNode);
-                link[startNode][nextNode].decrementCapacity();
-                link[nextNode][startNode].decrementCapacity();
+                // タイマーリセット前に「再開ノードまでの累積距離」を保存する。
+                // startTimer() でタイマーが 0 にリセットされるため、そのままでは
+                // flightDistance が path の先頭からの計算になってしまうのを防ぐ。
+                double base = 0.0;
+                for (int k = 0; k < path.length - 1; k++) {
+                    if (path[k] == startNode) break;
+                    base += link[path[k]][path[k + 1]].getDistance();
+                }
+                uav.setBaseFlightDistance(base);
                 uav.startTimer();
                 uav.setFlyingLink(link[startNode][nextNode]);
                 LinkStatusRecorder.getInstance().onLinkEnter(startNode, nextNode);

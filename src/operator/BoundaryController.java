@@ -28,9 +28,12 @@ import shared.util.ResultOutputManager;
 import network_manager.worker.AsyncUAVWorker;
 
 import legacy.eventdriven.EventDrivenMemorySimulator;
+import legacy.eventdriven.MemoryFlightScheduler;
 import legacy.polling.PollingMemorySimulator;
+import shared.util.BenchmarkRecorder;
 
 import java.io.*;
+import java.lang.management.ManagementFactory;
 import java.util.ArrayList;
 import java.util.LinkedList;
 import java.util.List;
@@ -1292,65 +1295,92 @@ public class BoundaryController {
                 System.out.println("平均発生間隔: " + statConfig.getArrival().getMeanIntervalSec() + "秒（指数分布）");
                 System.out.println("1回あたりUAV数: " + statConfig.getArrival().getUavCountPerBatch() + "機");
 
+                // 倍速選択
+                System.out.println("\n倍速を選択してください:");
+                System.out.println("  1: 1倍速（通常）");
+                System.out.println("  2: 10倍速");
+                System.out.println("  3: 50倍速");
+                System.out.println("  4: 100倍速");
+                int cfChoice = 1;
+                try {
+                    String cfInput = reader.readLine();
+                    if (cfInput != null && !cfInput.trim().isEmpty()) {
+                        cfChoice = Integer.parseInt(cfInput.trim());
+                        if (cfChoice < 1 || cfChoice > 4) cfChoice = 1;
+                    }
+                } catch (NumberFormatException e) {
+                    System.out.println("無効な入力です。1倍速を使用します。");
+                }
+                final int[] cfValues = {1, 10, 50, 100};
+                double compressionFactor = cfValues[cfChoice - 1];
+                System.out.println("倍速: " + (int)compressionFactor + "倍速");
+
+                // compressionFactor を各コンポーネントへ伝播
+                if (currentWorkerMode == WorkerMode.REDIS) {
+                    FlightScheduler.getInstance().setCompressionFactor(compressionFactor);
+                } else if (currentWorkerMode == WorkerMode.MEMORY_EVENT) {
+                    MemoryFlightScheduler.getInstance().setCompressionFactor(compressionFactor);
+                } else if (currentWorkerMode == WorkerMode.MEMORY_POLLING) {
+                    PollingMemorySimulator.getInstance().setCompressionFactor(compressionFactor);
+                }
+
                 // StatisticalSimulationControllerを初期化
                 StatisticalSimulationController statController = StatisticalSimulationController.getInstance();
                 statController.initialize(statConfig, nodeNum, beaconCluster);
+                statController.setCompressionFactor(compressionFactor);
 
                 // LinkStatusRecorderを開始
                 LinkStatusRecorder.getInstance().setSnapshotIntervalSeconds(statConfig.getSnapshotIntervalSec());
                 LinkStatusRecorder.getInstance().startSimulation();
 
+                // wall-clock 計測開始
+                long wallClockStart = System.currentTimeMillis();
+
+                // Redis ドレイン用カウンターをリセット
+                if (currentWorkerMode == WorkerMode.REDIS) {
+                    shared.redis.UAVFlightCounter.reset();
+                }
+
+                // パフォーマンスサンプラー開始
+                LogManager.getInstance().initMemoryLog();
+                PerformanceSampler perfSampler = new PerformanceSampler();
+                perfSampler.setDaemon(true);
+                perfSampler.start();
+
                 // コントローラーを開始
                 statController.start();
+
+                // スケジュール事前生成（壁時計ターゲット方式のため全イベントを先行生成）
+                schedule = statController.preGenerateSchedule(statConfig.getDurationSeconds());
 
                 // Phase 5-2: 非同期ルートリクエスト用Executorを初期化
                 initializeRouteRequestExecutor();
 
                 System.out.println("✓ 統計的シミュレーションを開始しました (seed=" + statConfig.getSeed() + ")");
                 System.out.println("シミュレーション時間: " + statConfig.getSimulationDurationHours() + "時間 (" + statConfig.getDurationSeconds() + "秒)");
+                System.out.println("[Phase 8] 事前生成スケジュール: " + schedule.size() + " クライアント");
 
-                // シミュレーションループ
+                // シミュレーションループ（壁時計ターゲット方式）
                 boolean timerStarted = false;
-                int lastProgressMinute = -1;
+                int lastProgressSimMinute = -1;
                 int loopIterationCount = 0;
                 String lastOperation = "初期化";
                 Throwable loopException = null;
+                double cumSimSec = 0.0;
+                long loopWallClockStart = System.currentTimeMillis();
 
-                // Phase 8: StatisticalSimulationControllerが実行中の間ループ
-                // （時間管理はStatisticalSimulationController内で一元管理）
-                // try-finally で例外発生時もクリーンアップを保証
                 try {
-                    while (statController.isRunning()) {
+                    for (ClientScheduleLoader.ScheduleEntry entry : schedule) {
                         loopIterationCount++;
+                        cumSimSec += entry.intervalAfterSec;
 
-                        // Phase 8-Debug: 100回ごとにループ状態をログ
-                        if (loopIterationCount % 100 == 0) {
-                            statController.logDiagnostic("LOOP_PROGRESS",
-                                String.format("iteration=%d,elapsed_sec=%.0f,memory_mb=%.1f",
-                                    loopIterationCount,
-                                    statController.getElapsedSeconds() * 1.0,
-                                    (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / 1024.0 / 1024.0));
-                        }
-
-                        // Phase 10: シミュレーション時間制限チェック（generateNextClient呼び出し前）
-                        // 35999秒時点での大量client生成を防止
-                        if (statController.getElapsedSeconds() >= statController.getConfig().getDurationSeconds()) {
-                            System.out.println("\n[Phase 8] シミュレーション時間終了");
-                            statController.logDiagnostic("LOOP_END_TIME_LIMIT",
-                                String.format("elapsed_sec=%d,iteration=%d",
-                                    statController.getElapsedSeconds(), loopIterationCount));
-                            break;
-                        }
-
-                        lastOperation = "generateNextClient";
-                        // クライアントを生成（時間超過時はnullが返され、内部でstop()が呼ばれる）
-                        ClientScheduleLoader.ScheduleEntry entry = statController.generateNextClient();
-                        if (entry == null) {
-                            // シミュレーション終了（時間経過またはエラー）
-                            System.out.println("\n[Phase 8] クライアント生成終了");
-                            statController.logDiagnostic("LOOP_END_NORMAL",
-                                String.format("reason=null_entry,iteration=%d", loopIterationCount));
-                            break;
+                        // 壁時計ターゲットまでスリープ（処理時間の誤差を吸収し3手法で同一タイミングを保証）
+                        long targetWallMs = loopWallClockStart
+                            + (long)(cumSimSec * 1000.0 / compressionFactor);
+                        long sleepMs = targetWallMs - System.currentTimeMillis();
+                        if (sleepMs > 1) {
+                            lastOperation = "Thread.sleep";
+                            Thread.sleep(sleepMs);
                         }
 
                         lastOperation = "createClientFromSchedule";
@@ -1397,23 +1427,22 @@ public class BoundaryController {
                                 (int) client.getFlow().getTheNumberOfUAV()));
                         } catch (IOException e) {
                             System.err.println("クライアント情報ファイル書き込みエラー: " + e.getMessage());
-                            // この例外はループを止めない（ファイル書き込みは補助的）
                         }
 
-                        // 5分ごとに進捗をログ出力
-                        int currentMinute = (int) statController.getElapsedMinutes();
-                        if (currentMinute > 0 && currentMinute % 5 == 0 && currentMinute != lastProgressMinute) {
+                        // 100回ごとにループ状態をログ
+                        if (loopIterationCount % 100 == 0) {
+                            statController.logDiagnostic("LOOP_PROGRESS",
+                                String.format("iteration=%d,cumSimSec=%.0f,memory_mb=%.1f",
+                                    loopIterationCount, cumSimSec,
+                                    (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()) / 1024.0 / 1024.0));
+                        }
+
+                        // 5シミュレーション分ごとに進捗ログ
+                        int currentSimMinute = (int)(cumSimSec / 60.0);
+                        if (currentSimMinute > 0 && currentSimMinute % 5 == 0
+                                && currentSimMinute != lastProgressSimMinute) {
                             statController.logProgress();
-                            lastProgressMinute = currentMinute;
-                        }
-
-                        // 次の生成まで待機（指数分布に従った間隔）
-                        // ただし、シミュレーション終了時刻を超えないようにする
-                        lastOperation = "Thread.sleep";
-                        long waitMs = (long) (entry.intervalAfterSec * 1000);
-                        long remainingMs = statController.getRemainingSeconds() * 1000;
-                        if (waitMs > 0 && remainingMs > 0) {
-                            Thread.sleep(Math.min(waitMs, remainingMs));
+                            lastProgressSimMinute = currentSimMinute;
                         }
                     }
                 } catch (RuntimeException e) {
@@ -1431,7 +1460,7 @@ public class BoundaryController {
                     Thread.currentThread().interrupt();
                     System.err.println("[Phase 8] InterruptedException発生: " + lastOperation + " (iteration=" + loopIterationCount + ")");
                 }
-                // finally ブロックは不要（以下のクリーンアップコードが常に実行される）
+                double loopElapsedSec = (System.currentTimeMillis() - loopWallClockStart) / 1000.0;
 
                 // Phase 8: ループ終了の診断情報
                 if (loopException != null) {
@@ -1450,6 +1479,23 @@ public class BoundaryController {
                     statController.stop();
                 }
 
+                // ドレインフェーズ: client生成停止後、飛行中UAVの完了を待つ
+                // 全モード共通: 残UAV=0になるまで無制限に待機（スタック検知なし）
+                System.out.println("\n[Phase 8] ドレイン待機開始...");
+                long drainStart = System.currentTimeMillis();
+                if (currentWorkerMode == WorkerMode.MEMORY_POLLING) {
+                    PollingMemorySimulator.getInstance().waitForDrain();
+                } else if (currentWorkerMode == WorkerMode.MEMORY_EVENT) {
+                    EventDrivenMemorySimulator.getInstance().waitForDrain();
+                } else if (currentWorkerMode == WorkerMode.REDIS) {
+                    waitForRedisDrain();
+                }
+                double drainElapsedSec = (System.currentTimeMillis() - drainStart) / 1000.0;
+                System.out.println("[Phase 8] ドレイン完了 (elapsed=" + String.format("%.1f", drainElapsedSec) + "s)");
+
+                // パフォーマンスサンプラー停止
+                perfSampler.running = false;
+
                 // Phase 8: 統計的シミュレーションモードを無効化
                 setStatisticalSimulationMode(false);
 
@@ -1467,12 +1513,47 @@ public class BoundaryController {
                 LogManager.getInstance().logSimulationSummary(statController.getGeneratedClientCount(), totalElapsedMs);
 
                 statController.logStatistics();
+
+                // ベンチマーク記録
+                double wallClockSec = (System.currentTimeMillis() - wallClockStart) / 1000.0;
+                String benchMode = currentWorkerMode == WorkerMode.REDIS ? "Redis"
+                    : currentWorkerMode == WorkerMode.MEMORY_POLLING ? "MemoryPolling"
+                    : "MemoryEventDriven";
+                int completedUAVs_actual;
+                if (currentWorkerMode == WorkerMode.REDIS) {
+                    completedUAVs_actual = FlightScheduler.getInstance().getCompletedFlights();
+                } else if (currentWorkerMode == WorkerMode.MEMORY_EVENT) {
+                    completedUAVs_actual = EventDrivenMemorySimulator.getInstance().getCompletedFlights();
+                } else {
+                    // MEMORY_POLLING: 残キューを引いた数が完了数
+                    completedUAVs_actual = statController.getTotalUavCount()
+                        - PollingMemorySimulator.getInstance().getFlyingCount()
+                        - PollingMemorySimulator.getInstance().getWaitingCount();
+                }
+                BenchmarkRecorder.record(
+                    RESULT_BASE_DIR,
+                    benchMode,
+                    compressionFactor,
+                    statConfig.getSimulationDurationHours(),
+                    loopElapsedSec,
+                    drainElapsedSec,
+                    completedUAVs_actual,
+                    statController.getTotalUavCount(),
+                    perfSampler.getPeakMemoryMB(),
+                    perfSampler.getAvgCpuPercent());
+
                 System.out.println("\n✓ 統計的シミュレーション完了");
                 System.out.println("  シミュレーション時間: " + String.format("%.1f", totalElapsedMs / 1000.0 / 60.0) + " 分");
+                System.out.println("  ループ経過時間: " + String.format("%.1f", loopElapsedSec) + " 秒");
+                System.out.println("  ドレイン時間: " + String.format("%.1f", drainElapsedSec) + " 秒");
+                System.out.println("  実経過時間 (total): " + String.format("%.1f", wallClockSec) + " 秒");
                 System.out.println("  総クライアント数: " + statController.getGeneratedClientCount());
-                System.out.println("  総UAV数: " + statController.getTotalUavCount());
+                System.out.println("  総UAV数: " + statController.getTotalUavCount()
+                    + " (完了: " + completedUAVs_actual + ")");
                 System.out.println("  最終平均リンク負荷率: " + String.format("%.2f%%",
                         LinkStatusRecorder.getInstance().getAverageLoadRate()));
+                System.out.println("  ピークメモリ: " + String.format("%.1f", perfSampler.getPeakMemoryMB()) + " MB");
+                System.out.println("  平均CPU: " + String.format("%.1f", perfSampler.getAvgCpuPercent()) + "%");
 
                 // 可視化: シミュレーション終了通知（Redis モードのみ）
                 if (currentWorkerMode == WorkerMode.REDIS) {
@@ -1790,6 +1871,106 @@ public class BoundaryController {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             LogManager.getInstance().error("メインスレッドが中断されました", e);
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // 統計的シミュレーション補助: Redis ドレイン
+    // ─────────────────────────────────────────────────────────────────
+
+    /**
+     * Redis モードのドレイン待機。
+     * UAVFlightCounter が 0 になるまで無制限に待機する。スタック検知は行わない。
+     */
+    private static void waitForRedisDrain() {
+        long lastLogTime = System.currentTimeMillis();
+
+        System.out.println("[Redis drain] ドレイン待機開始");
+        while (true) {
+            long remaining = shared.redis.UAVFlightCounter.get();
+            if (remaining <= 0) {
+                System.out.println("[Redis drain] ドレイン完了 (active_count=0)");
+                return;
+            }
+
+            if (System.currentTimeMillis() - lastLogTime >= 10_000) {
+                System.out.println("[Redis drain] 進捗: 残 UAV=" + remaining);
+                lastLogTime = System.currentTimeMillis();
+            }
+
+            try {
+                Thread.sleep(1000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                System.err.println("[Redis drain] 割り込み発生");
+                return;
+            }
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // 統計的シミュレーション補助: パフォーマンスサンプラー
+    // ─────────────────────────────────────────────────────────────────
+
+    /**
+     * シミュレーション中の JVM メモリ・CPU を定期サンプリングするスレッド。
+     */
+    static class PerformanceSampler extends Thread {
+        volatile boolean running = true;
+        private long peakMemoryBytes = 0;
+        private double cpuLoadSum = 0;
+        private int cpuSamples = 0;
+
+        @Override
+        public void run() {
+            com.sun.management.OperatingSystemMXBean osBean =
+                (com.sun.management.OperatingSystemMXBean)
+                ManagementFactory.getOperatingSystemMXBean();
+            java.util.List<java.lang.management.GarbageCollectorMXBean> gcBeans =
+                ManagementFactory.getGarbageCollectorMXBeans();
+            int tickCount = 0;
+            while (running) {
+                long used = Runtime.getRuntime().totalMemory()
+                    - Runtime.getRuntime().freeMemory();
+                if (used > peakMemoryBytes) peakMemoryBytes = used;
+                double cpu = osBean.getProcessCpuLoad();
+                if (cpu >= 0) {
+                    cpuLoadSum += cpu;
+                    cpuSamples++;
+                }
+                // 10秒ごとにメモリ遷移ログへ書き込む
+                tickCount++;
+                if (tickCount % 10 == 0) {
+                    long committed = Runtime.getRuntime().totalMemory();
+                    long max       = Runtime.getRuntime().maxMemory();
+                    long gcCount   = gcBeans.stream()
+                        .mapToLong(java.lang.management.GarbageCollectorMXBean::getCollectionCount)
+                        .filter(c -> c >= 0).sum();
+                    long gcTimeMs  = gcBeans.stream()
+                        .mapToLong(java.lang.management.GarbageCollectorMXBean::getCollectionTime)
+                        .filter(t -> t >= 0).sum();
+                    LogManager.getInstance().logMemoryUsage(
+                        used      / 1024.0 / 1024.0,
+                        committed / 1024.0 / 1024.0,
+                        max       / 1024.0 / 1024.0,
+                        gcCount, gcTimeMs,
+                        cpu >= 0 ? cpu * 100.0 : 0.0);
+                }
+                try {
+                    Thread.sleep(1000);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+
+        double getPeakMemoryMB() {
+            return peakMemoryBytes / 1024.0 / 1024.0;
+        }
+
+        double getAvgCpuPercent() {
+            return cpuSamples > 0 ? cpuLoadSum / cpuSamples * 100.0 : 0.0;
         }
     }
 }

@@ -15,6 +15,11 @@ public class UAVFlightTimer {
 
     public void start(Uav uav) {
         if (!isTiming) {
+            // 再開時に累積飛行時間をリセットする。
+            // processWaitingUAVs が setBaseFlightDistance で「再開ノードまでの累積距離」を
+            // 保存するため、タイマーは 0 から再スタートしないと flightDistance が
+            // 二重計上になり UAV が実際より先の位置に計算されてしまう。
+            this.totalElapsedTime = 0;
             this.startTime = System.currentTimeMillis();
             this.isTiming = true;
             String message = "client" + uav.getClientId() + " No" + uav.getId() + " 飛行タイマーが開始されました。";
@@ -36,6 +41,14 @@ public class UAVFlightTimer {
             return (totalElapsedTime + (System.currentTimeMillis() - startTime)) / 1000;
         }
         return totalElapsedTime / 1000;
+    }
+
+    /** ミリ秒精度で飛行時間を返す（高CF環境での切り捨て誤差対策用）。 */
+    public long getFlightTimeMs() {
+        if (isTiming) {
+            return totalElapsedTime + (System.currentTimeMillis() - startTime);
+        }
+        return totalElapsedTime;
     }
 
     public void reset() {

@@ -48,8 +48,6 @@ public class PollingDijkstraRouteSearcher extends DijkstraRouteSearcher {
 
         int u = path[0];
         int v = path[1];
-        double firstLinkCapacity = link[u][v].getCapacity();
-        final int[] flowCounter = {0};
 
         ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(1);
 
@@ -59,16 +57,16 @@ public class PollingDijkstraRouteSearcher extends DijkstraRouteSearcher {
             scheduler.schedule(() -> {
                 currentUAV.setPath(path.clone());
 
-                if (flowCounter[0] < firstLinkCapacity) {
+                // tryDecrementCapacity でチェックとデクリメントをアトミックに実行する。
+                // 旧実装の stale な flowCounter + 遅延 decrementCapacity は
+                // 並行クライアントスレッドにより容量が負値になるレースコンディションの原因だった。
+                if (Link.tryDecrementBidirectional(link[u][v], link[v][u])) {
                     currentUAV.startTimer();
                     currentUAV.setFlyingLink(link[u][v]);
                     currentUAV.setPassedLink(link[u][v]);
                     synchronized (flyingUavQueue) {
                         flyingUavQueue.add(currentUAV);
                     }
-                    link[u][v].decrementCapacity();
-                    link[v][u].decrementCapacity();
-                    flowCounter[0]++;
                     LogManager.getInstance().log(
                             "[PollingMode] client" + currentUAV.getClientId()
                             + " UAV" + currentUAV.getId()

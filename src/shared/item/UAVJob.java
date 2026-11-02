@@ -215,10 +215,13 @@ public class UAVJob implements Serializable {
     /**
      * 待機を終了し、待機時間を加算
      * 飛行開始前は flightStayingTime に、飛行開始後は totalWaitingTime に加算
+     *
+     * @param compressionFactor 時間圧縮倍率。wall-clock 差分をシミュレーション秒に変換するために乗算する。
+     *                          通常運転では 1.0 を渡す。
      */
-    public void endWaiting() {
+    public void endWaiting(double compressionFactor) {
         if (waitingStartTime > 0) {
-            double waitingSeconds = (System.currentTimeMillis() - waitingStartTime) / 1000.0;
+            double waitingSeconds = (System.currentTimeMillis() - waitingStartTime) / 1000.0 * compressionFactor;
             if (hasStartedFlight) {
                 // 飛行開始後の待機 -> バッテリー消費あり
                 this.totalWaitingTime += waitingSeconds;
@@ -267,10 +270,12 @@ public class UAVJob implements Serializable {
     /**
      * 経路待ちを終了し、pathWaitTimeを記録
      * Phase 11: pathWaitTimeは別カラムで出力するため、flightStayingTimeには加算しない
+     *
+     * @param compressionFactor 時間圧縮倍率。wall-clock 差分をシミュレーション秒に変換するために乗算する。
      */
-    public void endPathWaiting() {
+    public void endPathWaiting(double compressionFactor) {
         if (pathWaitingStartTime > 0) {
-            this.pathWaitTime = (System.currentTimeMillis() - pathWaitingStartTime) / 1000.0;
+            this.pathWaitTime = (System.currentTimeMillis() - pathWaitingStartTime) / 1000.0 * compressionFactor;
             // Phase 11: flightStayingTimeへの加算を削除（pathWaitTimeは独立）
             this.pathWaitingStartTime = 0;
         }

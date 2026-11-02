@@ -60,7 +60,7 @@ public class FlightScheduler {
 
     // Phase 3b-10: オートスケーリング設定
     private static final int MIN_POOL_SIZE = 16;
-    private static final int MAX_POOL_SIZE = 32;
+    private static final int MAX_POOL_SIZE = 128;
     private static final int SCALE_STEP = 4;
     private static final double SCALE_UP_THRESHOLD = 0.9;    // 90%でスケールアップ
     private static final double SCALE_DOWN_THRESHOLD = 0.5;  // 50%未満でスケールダウン
@@ -71,8 +71,30 @@ public class FlightScheduler {
     private ScheduledExecutorService monitorExecutor;
     private AtomicLong lowUsageStartTime = new AtomicLong(0);
 
+    // Redis I/O 定期集計用統計（操作種別ごとに count / totalNs / maxNs）
+    private static final long IO_LOG_INTERVAL_MS = 10_000;
+    private final AtomicLong lastIoLogTime      = new AtomicLong(0);
+    private final AtomicLong ioRecoverCount     = new AtomicLong(0);
+    private final AtomicLong ioRecoverTotalNs   = new AtomicLong(0);
+    private final AtomicLong ioRecoverMaxNs     = new AtomicLong(0);
+    private final AtomicLong ioConsumeCount     = new AtomicLong(0);
+    private final AtomicLong ioConsumeTotalNs   = new AtomicLong(0);
+    private final AtomicLong ioConsumeMaxNs     = new AtomicLong(0);
+    private final AtomicLong ioHasWaitCount     = new AtomicLong(0);
+    private final AtomicLong ioHasWaitTotalNs   = new AtomicLong(0);
+    private final AtomicLong ioHasWaitMaxNs     = new AtomicLong(0);
+    private final AtomicLong ioDequeueCount     = new AtomicLong(0);
+    private final AtomicLong ioDequeueTotalNs   = new AtomicLong(0);
+    private final AtomicLong ioDequeueMaxNs     = new AtomicLong(0);
+    private final AtomicLong ioEnqueueCount     = new AtomicLong(0);
+    private final AtomicLong ioEnqueueTotalNs   = new AtomicLong(0);
+    private final AtomicLong ioEnqueueMaxNs     = new AtomicLong(0);
+
     // スレッドプールサイズ（初期値、後方互換性のため残す）
     private static final int SCHEDULER_POOL_SIZE = MIN_POOL_SIZE;
+
+    // 時間圧縮倍率（1.0 = 通常速度）
+    private volatile double compressionFactor = 1.0;
 
     // デバッグモード: 一時停止フラグ（B レベル完全停止）
     private final java.util.concurrent.atomic.AtomicBoolean isPaused =
@@ -115,6 +137,8 @@ public class FlightScheduler {
                 // スレッド数遷移ログを初期化・記録
                 LogManager.getInstance().initThreadCountLog();
                 LogManager.getInstance().logThreadCountChange(MIN_POOL_SIZE, "INIT");
+                // Redis I/O 統計ログを初期化
+                LogManager.getInstance().initRedisIoLog();
 
                 LogManager.getInstance().log("Phase 3b-10: FlightScheduler initialized (poolSize=" + MIN_POOL_SIZE +
                     ", autoScaling=" + MIN_POOL_SIZE + "-" + MAX_POOL_SIZE + ")");
@@ -178,8 +202,8 @@ public class FlightScheduler {
             LinkStatusRecorder.getInstance().onWaitingEnd(fromNode, toNode);
         }
 
-        // Phase 3b-9: 待機中だった場合は待機時間を確定
-        job.endWaiting();
+        // Phase 3b-9: 待機中だった場合は待機時間を確定（CF で wall-clock → シミュレーション秒に変換）
+        job.endWaiting(compressionFactor);
 
         // Phase 5: 1ホップ目の場合は飛行開始をマーク
         // これ以降の待機はtotalWaitingTime（バッテリー消費あり）に記録される
@@ -223,11 +247,11 @@ public class FlightScheduler {
      * @param linkIndex 飛行するリンクのインデックス
      */
     private void scheduleNextLink(UAVJob job, int linkIndex) {
-        // 飛行時間を計算
+        // 飛行時間を計算（圧縮対応: flightTimeMs ÷ compressionFactor）
         double distance = job.getLinkDistance(linkIndex);
         double speed = job.getSpeed();
         double flightTimeSec = distance / speed;
-        long flightTimeMs = (long)(flightTimeSec * 1000);
+        long flightTimeMs = Math.max(1L, (long)(flightTimeSec * 1000 / compressionFactor));
 
         int[] path = job.getPath();
         int fromNode = path[linkIndex];
@@ -301,12 +325,18 @@ public class FlightScheduler {
         // 3. 待機UAVの有無をチェック（容量回復と消費をアトミックに処理）
         // Phase 8-Fix: Race condition防止のため、容量回復と待機UAV消費を同時に行う
         int[] normalized = UAVEventChannels.normalizeLink(fromNode, toNode);
+
+        long t0 = System.nanoTime();
         boolean hasWaitingUAV = waitingManager.hasWaitingUAV(normalized[0], normalized[1]);
+        recordIo(ioHasWaitCount, ioHasWaitTotalNs, ioHasWaitMaxNs, System.nanoTime() - t0);
 
         if (hasWaitingUAV) {
             // 待機UAVがいる場合: 容量回復と消費が相殺 → Redis容量変化なし
             // キュー経由せず直接飛行開始させる（Race condition防止）
+            t0 = System.nanoTime();
             UAVJob waitingJob = waitingManager.dequeue(normalized[0], normalized[1]);
+            recordIo(ioDequeueCount, ioDequeueTotalNs, ioDequeueMaxNs, System.nanoTime() - t0);
+
             if (waitingJob != null) {
                 // DEBUG: 117-123リンクの待機キュー削除を専用ログに記録
                 int remainingCount = waitingManager.getWaitingCount(normalized[0], normalized[1]);
@@ -321,7 +351,10 @@ public class FlightScheduler {
             }
         } else {
             // 待機UAVがいない場合: 容量を回復
+            t0 = System.nanoTime();
             double newCapacity = capacityManager.recoverCapacity(fromNode, toNode);
+            recordIo(ioRecoverCount, ioRecoverTotalNs, ioRecoverMaxNs, System.nanoTime() - t0);
+
             LogManager.getInstance().log(
                 "Phase 8-Fix: link[" + fromNode + "][" + toNode + "] 容量回復 → " + newCapacity
             );
@@ -337,7 +370,11 @@ public class FlightScheduler {
         int nextFrom = path[linkIndex + 1];
         int nextTo = path[linkIndex + 2];
 
-        if (!capacityManager.tryConsumeCapacity(nextFrom, nextTo)) {
+        t0 = System.nanoTime();
+        boolean capacityAvailable = capacityManager.tryConsumeCapacity(nextFrom, nextTo);
+        recordIo(ioConsumeCount, ioConsumeTotalNs, ioConsumeMaxNs, System.nanoTime() - t0);
+
+        if (!capacityAvailable) {
             // 容量不足 → 途中待機
             onMidFlightWaiting(job, linkIndex + 1, nextFrom, nextTo);
             return;
@@ -380,7 +417,9 @@ public class FlightScheduler {
         LinkStatusRecorder.getInstance().onWaitingStart(fromNode, toNode);
 
         // 待機キューに登録
+        long ioT0 = System.nanoTime();
         waitingManager.enqueue(fromNode, toNode, job);
+        recordIo(ioEnqueueCount, ioEnqueueTotalNs, ioEnqueueMaxNs, System.nanoTime() - ioT0);
 
         // 可視化: HOVERING状態を報告（飛行中に次ホップ容量超過でノード待機）
         VizStateManager.getInstance().reportHovering(job.getUavId(), job.getClientId(), fromNode);
@@ -429,6 +468,7 @@ public class FlightScheduler {
 
         activeFlights.decrementAndGet();
         int completed = completedFlights.incrementAndGet();
+        shared.redis.UAVFlightCounter.decrement();
 
         // Phase 5: 時間情報を取得
         double realFlightTime = job.getElapsedFlightTime();       // 純粋な飛行時間
@@ -562,8 +602,8 @@ public class FlightScheduler {
             return;
         }
 
-        // Phase 4: 経路待ち時間を確定
-        waitingJob.endPathWaiting();
+        // Phase 4: 経路待ち時間を確定（CF で wall-clock → シミュレーション秒に変換）
+        waitingJob.endPathWaiting(compressionFactor);
 
         // 経路をコピー
         int[] originalPath = job.getPath();
@@ -666,6 +706,20 @@ public class FlightScheduler {
     // Phase 3b-8: セッションID関連メソッド
 
     /**
+     * 時間圧縮倍率を設定する。モニタリング間隔も圧縮される。
+     * @param factor 圧縮倍率（1, 10, 50, 100 など）
+     */
+    public void setCompressionFactor(double factor) {
+        this.compressionFactor = factor;
+        // オートスケーリング監視を圧縮間隔で再起動
+        if (monitorExecutor != null && !monitorExecutor.isShutdown()) {
+            monitorExecutor.shutdownNow();
+        }
+        startAutoScalingMonitor();
+        LogManager.getInstance().log("FlightScheduler: compressionFactor 設定 = " + factor);
+    }
+
+    /**
      * セッションIDを設定
      * @param sessionId セッションID
      */
@@ -727,14 +781,15 @@ public class FlightScheduler {
             return t;
         });
 
+        long monitorIntervalMs = Math.max(100L, (long)(MONITOR_INTERVAL_MS / compressionFactor));
         monitorExecutor.scheduleAtFixedRate(
             this::checkAndScale,
-            MONITOR_INTERVAL_MS,
-            MONITOR_INTERVAL_MS,
+            monitorIntervalMs,
+            monitorIntervalMs,
             TimeUnit.MILLISECONDS
         );
 
-        LogManager.getInstance().log("Phase 3b-10: オートスケーリング監視開始 (間隔=" + MONITOR_INTERVAL_MS + "ms)");
+        LogManager.getInstance().log("Phase 3b-10: オートスケーリング監視開始 (間隔=" + monitorIntervalMs + "ms)");
     }
 
     /**
@@ -742,6 +797,16 @@ public class FlightScheduler {
      */
     private void checkAndScale() {
         try {
+            // Redis I/O 定期集計ログ（10秒ごと）
+            long now = System.currentTimeMillis();
+            long last = lastIoLogTime.get();
+            if (last == 0) {
+                lastIoLogTime.set(now);
+            } else if (now - last >= IO_LOG_INTERVAL_MS) {
+                lastIoLogTime.set(now);
+                logRedisIoStats();
+            }
+
             int currentPoolSize = scheduler.getCorePoolSize();
             int activeCount = scheduler.getActiveCount();
             double usage = (double) activeCount / currentPoolSize;
@@ -764,7 +829,6 @@ public class FlightScheduler {
 
             // スケールダウン判定
             if (usage < SCALE_DOWN_THRESHOLD && currentPoolSize > MIN_POOL_SIZE) {
-                long now = System.currentTimeMillis();
                 long lowUsageStart = lowUsageStartTime.get();
 
                 if (lowUsageStart == 0) {
@@ -792,6 +856,25 @@ public class FlightScheduler {
         } catch (Exception e) {
             LogManager.getInstance().error("Phase 3b-10: オートスケーリングエラー", e);
         }
+    }
+
+    /** Redis I/O 統計を1操作分記録する */
+    private void recordIo(AtomicLong count, AtomicLong totalNs, AtomicLong maxNs, long ns) {
+        count.incrementAndGet();
+        totalNs.addAndGet(ns);
+        maxNs.updateAndGet(prev -> Math.max(prev, ns));
+    }
+
+    /** Redis I/O 統計を集計してファイルに書き込み、カウンタをリセットする */
+    private void logRedisIoStats() {
+        long rc = ioRecoverCount.getAndSet(0),   rt = ioRecoverTotalNs.getAndSet(0),   rm = ioRecoverMaxNs.getAndSet(0);
+        long cc = ioConsumeCount.getAndSet(0),   ct = ioConsumeTotalNs.getAndSet(0),   cm = ioConsumeMaxNs.getAndSet(0);
+        long hc = ioHasWaitCount.getAndSet(0),   ht = ioHasWaitTotalNs.getAndSet(0),   hm = ioHasWaitMaxNs.getAndSet(0);
+        long dc = ioDequeueCount.getAndSet(0),   dt = ioDequeueTotalNs.getAndSet(0),   dm = ioDequeueMaxNs.getAndSet(0);
+        long ec = ioEnqueueCount.getAndSet(0),   et = ioEnqueueTotalNs.getAndSet(0),   em = ioEnqueueMaxNs.getAndSet(0);
+
+        LogManager.getInstance().logRedisIoStats(
+            rc, rt, rm, cc, ct, cm, hc, ht, hm, dc, dt, dm, ec, et, em);
     }
 
     /**

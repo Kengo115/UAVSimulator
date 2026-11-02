@@ -15,6 +15,8 @@ public class Uav {
     private int stayedBeaconId = -1;
     private Link flyingLink;
     private Link passedLink;
+    /** 待機→再開時に保存する「再開前の累積飛行距離」(m)。初期値 0。 */
+    private double baseFlightDistance = 0.0;
 
     // コンストラクタ
     public Uav(double speed, double x, double y, int id, Beacon Source, Beacon Destination, int clientId) {
@@ -68,6 +70,11 @@ public class Uav {
 
     public long getFlightTime() {
         return flightTimer.getFlightTime();
+    }
+
+    /** ミリ秒精度で飛行時間を返す（高CF環境での切り捨て誤差対策用）。 */
+    public long getFlightTimeMs() {
+        return flightTimer.getFlightTimeMs();
     }
 
     // 待機タイマーの管理
@@ -158,4 +165,7 @@ public class Uav {
     public Link getPassedLink() {
         return passedLink;
     }
+
+    public double getBaseFlightDistance() { return baseFlightDistance; }
+    public void setBaseFlightDistance(double d) { this.baseFlightDistance = d; }
 }

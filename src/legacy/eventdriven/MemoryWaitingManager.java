@@ -4,6 +4,8 @@ import shared.item.UAVJob;
 
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -63,6 +65,20 @@ public class MemoryWaitingManager {
     /** 全リンクの待機 UAV 合計数 */
     public int getTotalWaitingCount() {
         return totalCount.get();
+    }
+
+    /**
+     * 待機中のエントリ（リンクキー → 待機数）を返す。空のリンクは含まない。診断用。
+     * キー形式: "waiting:link:lo:hi"
+     */
+    public synchronized Map<String, Integer> getWaitingEntries() {
+        Map<String, Integer> result = new HashMap<>();
+        for (Map.Entry<String, Deque<UAVJob>> entry : waitingQueues.entrySet()) {
+            if (!entry.getValue().isEmpty()) {
+                result.put(entry.getKey(), entry.getValue().size());
+            }
+        }
+        return result;
     }
 
     /** 全キューをクリアする */

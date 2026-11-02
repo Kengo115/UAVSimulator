@@ -12,6 +12,8 @@ import shared.util.LogManager;
 import java.io.File;
 import java.io.FileWriter;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Random;
 
 /**
@@ -72,7 +74,23 @@ public class StatisticalSimulationController {
     // Phase 8: 1時間ごとの進捗ログ用
     private int lastHourlyLogHour = 0;
 
+    // 時間圧縮倍率（1.0 = 通常速度）
+    private double compressionFactor = 1.0;
+
     private StatisticalSimulationController() {
+    }
+
+    /**
+     * 時間圧縮倍率を設定する。
+     * start() 呼び出し前に設定すること。
+     * @param factor 圧縮倍率（1, 10, 50, 100 など）
+     */
+    public void setCompressionFactor(double factor) {
+        this.compressionFactor = factor;
+    }
+
+    public double getCompressionFactor() {
+        return compressionFactor;
     }
 
     public static synchronized StatisticalSimulationController getInstance() {
@@ -319,6 +337,52 @@ public class StatisticalSimulationController {
     }
 
     /**
+     * シミュレーション開始前にすべてのスケジュールエントリを事前生成する。
+     *
+     * 壁時計ターゲット方式のために使用する。全イベントを先に生成しておくことで、
+     * 手法ごとのループオーバーヘッドに関係なく同一クライアント数・同一順序を保証する。
+     *
+     * @param simDurationSec シミュレーション時間（秒）
+     * @return 生成済みスケジュールエントリのリスト（累積シミュレーション秒が simDurationSec を超えた時点で停止）
+     */
+    public List<ClientScheduleLoader.ScheduleEntry> preGenerateSchedule(double simDurationSec) {
+        List<ClientScheduleLoader.ScheduleEntry> schedule = new ArrayList<>();
+        double cumSim = 0.0;
+        long now = System.currentTimeMillis();
+
+        while (true) {
+            double interval = intervalGenerator.nextIntervalSec();
+            cumSim += interval;
+            if (cumSim >= simDurationSec) break;
+
+            int source = random.nextInt(nodeCount);
+            int dest;
+            do {
+                dest = random.nextInt(nodeCount);
+            } while (dest == source);
+
+            int uavCount = config.getArrival().getUavCountPerBatch();
+
+            generatedClientCount++;
+            totalUavCount += uavCount;
+
+            ClientScheduleLoader.ScheduleEntry entry = new ClientScheduleLoader.ScheduleEntry(
+                    generatedClientCount, source, dest, uavCount, interval);
+            schedule.add(entry);
+
+            // 事前生成時はタイムスタンプとしてシミュレーション仮想時刻を使用する
+            writeClientGenerationCsv(generatedClientCount, cumSim, source, dest, uavCount, interval, currentState);
+        }
+
+        LogManager.getInstance().log("Phase 8: スケジュール事前生成完了 - エントリ数=" + schedule.size()
+                + ", 総UAV数=" + totalUavCount);
+        System.out.println("[Phase 8] スケジュール事前生成完了: " + schedule.size() + " クライアント, "
+                + totalUavCount + " UAV (cumSimSec=" + String.format("%.1f", cumSim) + "s)");
+
+        return schedule;
+    }
+
+    /**
      * 次のクライアント生成エントリを取得
      * @return スケジュールエントリ（シミュレーション終了時はnull）
      */
@@ -327,9 +391,9 @@ public class StatisticalSimulationController {
             return null;
         }
 
-        // シミュレーション終了チェック
+        // シミュレーション終了チェック（圧縮対応: 実経過 >= 設定時間/CF）
         long now = System.currentTimeMillis();
-        if (now - simulationStartTime >= config.getDurationMillis()) {
+        if (now - simulationStartTime >= config.getDurationMillis() / compressionFactor) {
             stop();
             return null;
         }
@@ -406,12 +470,14 @@ public class StatisticalSimulationController {
     }
 
     /**
-     * 残り時間を取得（秒）
+     * 残り時間を取得（シミュレーション秒）
+     * compressionFactor 対応: wall-clock経過 × CF = シミュレーション経過
      */
     public long getRemainingSeconds() {
         if (simulationStartTime == 0) return config.getDurationSeconds();
         long elapsed = System.currentTimeMillis() - simulationStartTime;
-        long remaining = config.getDurationMillis() - elapsed;
+        long simElapsedMs = (long)(elapsed * compressionFactor);
+        long remaining = config.getDurationMillis() - simElapsedMs;
         return Math.max(0, remaining / 1000);
     }
 
@@ -421,7 +487,8 @@ public class StatisticalSimulationController {
     public double getProgressPercent() {
         if (simulationStartTime == 0) return 0.0;
         long elapsed = System.currentTimeMillis() - simulationStartTime;
-        return Math.min(100.0, (elapsed * 100.0) / config.getDurationMillis());
+        long simElapsedMs = (long)(elapsed * compressionFactor);
+        return Math.min(100.0, (simElapsedMs * 100.0) / config.getDurationMillis());
     }
 
     /**
@@ -483,10 +550,10 @@ public class StatisticalSimulationController {
         if (!running) {
             return false;
         }
-        // シミュレーション時間を超過しているかチェック
+        // シミュレーション時間を超過しているかチェック（圧縮対応）
         if (simulationStartTime > 0 && config != null) {
             long now = System.currentTimeMillis();
-            if (now - simulationStartTime >= config.getDurationMillis()) {
+            if (now - simulationStartTime >= config.getDurationMillis() / compressionFactor) {
                 LogManager.getInstance().log("Phase 8: シミュレーション時間超過を検出 - 停止処理を開始");
                 stop();
                 return false;

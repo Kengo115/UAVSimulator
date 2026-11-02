@@ -18,6 +18,13 @@ public class MemoryCapacityManager {
     private final ConcurrentHashMap<String, AtomicInteger> capacityMap
             = new ConcurrentHashMap<>();
 
+    /**
+     * リンク単位のロックオブジェクトマップ。
+     * 正規化キー (lo:hi) で双方向リンクを同一ロックに対応させる。
+     * TOCTOU 競合修正 (tryConsumeCapacity ↔ recoverCapacity と enqueue ↔ dequeue をアトミック化) に使用。
+     */
+    private final ConcurrentHashMap<String, Object> linkLocks = new ConcurrentHashMap<>();
+
     // ─────────────────────────────────────────────────────────────────
     // 初期化
     // ─────────────────────────────────────────────────────────────────
@@ -86,6 +93,24 @@ public class MemoryCapacityManager {
         }
 
         syncToLinkArray(fromNode, toNode, newCap);
+    }
+
+    /**
+     * リンク単位のロックオブジェクトを返す（TOCTOU 競合修正用）。
+     * 双方向リンク (A→B, B→A) は同一のロックを共有する。
+     *
+     * <p>使い方:
+     * <pre>
+     *   synchronized (capacityManager.getLinkLock(from, to)) {
+     *       boolean ok = capacityManager.tryConsumeCapacity(from, to);
+     *       if (!ok) waitingManager.enqueue(from, to, job);
+     *   }
+     * </pre>
+     */
+    public Object getLinkLock(int fromNode, int toNode) {
+        int lo = Math.min(fromNode, toNode);
+        int hi = Math.max(fromNode, toNode);
+        return linkLocks.computeIfAbsent(lo + ":" + hi, k -> new Object());
     }
 
     /**

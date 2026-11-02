@@ -3,7 +3,6 @@ package legacy.eventdriven;
 import legacy.eventdriven.route.EventDrivenDijkstraRouteSearcher;
 import legacy.eventdriven.route.EventDrivenPGEPSRouteSearcher;
 import legacy.eventdriven.route.EventDrivenPSRouteSearcher;
-import operator.BoundaryController;
 import operator.controller.ServerController;
 import operator.route.RouteSearcher;
 import shared.client.Client;
@@ -28,9 +27,6 @@ import java.util.concurrent.atomic.AtomicInteger;
  *   - MemoryFlightScheduler
  *   - MemoryCapacityManager / MemoryWaitingManager / MemoryPathWaitingManager
  *   - MemoryJobQueue / MemoryCompletionTracker
- *
- * 結果ディレクトリは "memory_eventdriven" サブディレクトリを使用する。
- * BoundaryController.setCustomScaleDir("memory_eventdriven") を呼んでおく。
  *
  * Singleton パターン（実行期間中に1インスタンス）。
  */
@@ -86,9 +82,6 @@ public class EventDrivenMemorySimulator {
         int     node  = ServerController.getNodeCount();
         Link[][] link = ServerController.getLinkArray();
         int[][] adjMatrix = server.getAdjMatrix();
-
-        // 結果ディレクトリを memory_eventdriven に設定
-        BoundaryController.setCustomScaleDir("memory_eventdriven");
 
         // インメモリ管理クラスを生成
         capacityManager    = new MemoryCapacityManager();
@@ -161,10 +154,12 @@ public class EventDrivenMemorySimulator {
             int numLoop) throws IOException {
 
         // Physarum パラメータ・隣接行列リセット（初回以外）
+        // NOTE: capacityManager.initializeCapacities() はここで呼ばない。
+        // routeRequest() はフライト進行中に非同期で呼ばれるため、init 呼び出しは
+        // 飛行中 UAV の容量スロットを消去し孤立待機を発生させる。
+        // 容量管理は initialize() の初回 init のみで行い、以後は不変。
         if (runCounter.getAndIncrement() > 0) {
             server.reset();
-            // 容量を再初期化（リセット後に link が更新されるため）
-            capacityManager.initializeCapacities(ServerController.getLinkArray(), ServerController.getNodeCount());
         }
 
         RouteSearcher searcher;
@@ -187,6 +182,150 @@ public class EventDrivenMemorySimulator {
             + ", method=" + methodName + ", numLoop=" + numLoop);
 
         searcher.search(client, numLoop);
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // 圧縮倍率・ドレイン
+    // ─────────────────────────────────────────────────────────────────
+
+    /**
+     * 時間圧縮倍率を MemoryFlightScheduler へ伝播する。
+     * @param compressionFactor 圧縮倍率（1, 10, 50, 100 など）
+     */
+    public void setCompressionFactor(double compressionFactor) {
+        MemoryFlightScheduler.getInstance().setCompressionFactor(compressionFactor);
+    }
+
+    /**
+     * 飛行中・待機中 UAV がすべて完了するまで待機する（drain フェーズ）。
+     *
+     * remaining = jobQueue + processing + activeFlights + waiting + pathWaiting
+     * remaining == 0 になるまで待機する。
+     * 60秒間完了数の増加がない場合はスタックとみなしてログ出力後に返る。
+     * 10秒ごとに進捗ログを出力する。
+     */
+    public void waitForDrain() {
+        System.out.println("[EventDrivenMode] drain 待機開始 (workers=" + WORKER_COUNT + ")");
+        long lastLogTime      = System.currentTimeMillis();
+        long lastProgressTime = System.currentTimeMillis();
+        long lastCompleted    = 0;
+        final long STALL_DETECT_MS = 60_000;
+
+        while (true) {
+            int jobQueue   = MemoryJobQueue.getInstance().getQueueSize();
+            int processing = MemoryJobQueue.getInstance().getProcessingCount();
+            int active     = MemoryFlightScheduler.getInstance().getActiveFlights();
+            int waiting    = waitingManager    != null ? waitingManager.getTotalWaitingCount()    : 0;
+            int pathWait   = pathWaitingManager != null ? pathWaitingManager.getTotalWaitingCount() : 0;
+            long remaining = jobQueue + processing + active + waiting + pathWait;
+            long completed = MemoryFlightScheduler.getInstance().getCompletedFlights();
+
+            if (remaining == 0) {
+                System.out.println("[EventDrivenMode] drain 完了 (残 UAV なし, completed=" + completed + ")");
+                return;
+            }
+
+            // 進捗チェック（スタック検知）
+            if (completed > lastCompleted) {
+                lastCompleted    = completed;
+                lastProgressTime = System.currentTimeMillis();
+            } else if (System.currentTimeMillis() - lastProgressTime > STALL_DETECT_MS) {
+                int poolSize   = MemoryFlightScheduler.getInstance().getCurrentPoolSize();
+                int poolActive = MemoryFlightScheduler.getInstance().getActiveThreadCount();
+                int poolQueued = MemoryFlightScheduler.getInstance().getQueuedTaskCount();
+                System.err.println("[EventDrivenMode] ★スタック検知: " + (STALL_DETECT_MS / 1000)
+                    + "秒間進捗なし。残=" + remaining
+                    + " (jobQueue=" + jobQueue + ", processing=" + processing
+                    + ", active=" + active + ", waiting=" + waiting
+                    + ", pathWaiting=" + pathWait + ", completed=" + completed
+                    + ", pool=" + poolActive + "/" + poolSize + ", queued=" + poolQueued + ")");
+                // 孤立待機ジョブの診断: waiting>0 かつ capacity>0 のリンクを列挙
+                // → この状態は tryConsumeCapacity と enqueue の間の TOCTOU 競合で発生する
+                diagnoseOrphanedWaiting();
+                return;
+            }
+
+            if (System.currentTimeMillis() - lastLogTime >= 10_000) {
+                int poolSize   = MemoryFlightScheduler.getInstance().getCurrentPoolSize();
+                int poolActive = MemoryFlightScheduler.getInstance().getActiveThreadCount();
+                int poolQueued = MemoryFlightScheduler.getInstance().getQueuedTaskCount();
+                System.out.println("[EventDrivenMode] drain 進捗: 残=" + remaining
+                    + " (jobQueue=" + jobQueue + ", processing=" + processing
+                    + ", active=" + active + ", waiting=" + waiting
+                    + ", pathWaiting=" + pathWait + ", completed=" + completed
+                    + ", pool=" + poolActive + "/" + poolSize + ", queued=" + poolQueued + ")");
+                lastLogTime = System.currentTimeMillis();
+            }
+
+            try {
+                Thread.sleep(1000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                System.err.println("[EventDrivenMode] waitForDrain: 割り込み発生");
+                return;
+            }
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // 診断
+    // ─────────────────────────────────────────────────────────────────
+
+    /**
+     * 孤立待機ジョブ診断: waiting>0 かつ capacity>0 のリンクを検出して stderr に出力する。
+     *
+     * このような状態は tryConsumeCapacity と waitingManager.enqueue の間に
+     * capacityManager.recoverCapacity が割り込む TOCTOU 競合で発生する。
+     * 検出された場合、EventDriven の drain が永遠に終わらない根本原因を示す。
+     */
+    private void diagnoseOrphanedWaiting() {
+        if (waitingManager == null || capacityManager == null) return;
+
+        // ── linkWaiting 孤立診断 ──
+        java.util.Map<String, Integer> entries = waitingManager.getWaitingEntries();
+        if (entries.isEmpty()) {
+            System.err.println("[EventDrivenMode] 孤立待機診断: linkWaiting エントリなし");
+        } else {
+            int orphaned = 0;
+            StringBuilder sb = new StringBuilder("[EventDrivenMode] 孤立待機診断 (linkWaiting):\n");
+            for (java.util.Map.Entry<String, Integer> e : entries.entrySet()) {
+                // キー形式: "waiting:link:lo:hi"
+                String[] parts = e.getKey().split(":");
+                if (parts.length < 4) continue;
+                try {
+                    int lo  = Integer.parseInt(parts[2]);
+                    int hi  = Integer.parseInt(parts[3]);
+                    int cap = capacityManager.getCapacity(lo, hi);
+                    sb.append(String.format("  link%d↔%d: waiting=%d, cap=%d%s%n",
+                        lo, hi, e.getValue(), cap,
+                        cap > 0 ? " ← ★孤立(TOCTOU競合)" : ""));
+                    if (cap > 0) orphaned += e.getValue();
+                } catch (NumberFormatException ex) { /* skip */ }
+            }
+            sb.append("  孤立ジョブ合計: ").append(orphaned);
+            if (orphaned > 0) {
+                sb.append(" ← tryConsumeCapacity と enqueue の間に recoverCapacity が割り込んだ");
+            }
+            System.err.println(sb.toString());
+            LogManager.getInstance().log(sb.toString());
+        }
+
+        // ── pathWaiting 診断 ──
+        if (pathWaitingManager != null) {
+            int pathWaitTotal = pathWaitingManager.getTotalWaitingCount();
+            java.util.Map<Integer, Integer> pathEntries = pathWaitingManager.getWaitingEntries();
+            StringBuilder sb2 = new StringBuilder("[EventDrivenMode] 孤立待機診断 (pathWaiting):\n");
+            sb2.append("  pathWaiting 残留 UAV 合計: ").append(pathWaitTotal).append("\n");
+            if (!pathEntries.isEmpty()) {
+                sb2.append("  クライアント別残留:\n");
+                for (java.util.Map.Entry<Integer, Integer> e : pathEntries.entrySet()) {
+                    sb2.append(String.format("    client%d: %d 機残留%n", e.getKey(), e.getValue()));
+                }
+                sb2.append("  ← 先頭 UAV が第1ホップを通過しなかった場合チェーンが切れる");
+            }
+            System.err.println(sb2.toString());
+            LogManager.getInstance().log(sb2.toString());
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────
@@ -226,9 +365,6 @@ public class EventDrivenMemorySimulator {
 
         // MemoryFlightScheduler 停止
         MemoryFlightScheduler.reset();
-
-        // カスタムスケールディレクトリをクリア
-        BoundaryController.setCustomScaleDir(null);
 
         System.out.println("[EventDrivenMode] EventDrivenMemorySimulator 停止");
         LogManager.getInstance().log("[EventDrivenMode] EventDrivenMemorySimulator 停止");

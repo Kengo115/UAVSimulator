@@ -231,6 +231,7 @@ run: compile ensure-redis kill-sim
 	@echo "  結果出力先: $(RESULT_DIR_SIM)"
 	@echo "  ログ出力先: $(LOG_DIR_SIM)"
 	@echo "  JVM設定: $(JVM_OPTS)"
+	@rm -rf $(RESULT_DIR_SIM) $(LOG_DIR_SIM)
 	@mkdir -p $(RESULT_DIR_SIM) $(LOG_DIR_SIM)
 	REDIS_PORT=$(REDIS_PORT_NUM) RESULT_DIR=$(RESULT_DIR_SIM) LOG_DIR=$(LOG_DIR_SIM) SIM_ID=$(SIM_ID) \
 		MAVEN_OPTS="$(JVM_OPTS)" mvn exec:java -Dexec.mainClass="operator.BoundaryController"
@@ -244,6 +245,7 @@ run-quick: ensure-redis kill-sim
 	@echo "  結果出力先: $(RESULT_DIR_SIM)"
 	@echo "  ログ出力先: $(LOG_DIR_SIM)"
 	@echo "  JVM設定: $(JVM_OPTS)"
+	@rm -rf $(RESULT_DIR_SIM) $(LOG_DIR_SIM)
 	@mkdir -p $(RESULT_DIR_SIM) $(LOG_DIR_SIM)
 	REDIS_PORT=$(REDIS_PORT_NUM) RESULT_DIR=$(RESULT_DIR_SIM) LOG_DIR=$(LOG_DIR_SIM) SIM_ID=$(SIM_ID) \
 		MAVEN_OPTS="$(JVM_OPTS)" mvn exec:java -Dexec.mainClass="operator.BoundaryController"
@@ -251,6 +253,7 @@ run-quick: ensure-redis kill-sim
 # シミュレータを実行（メモリ制限なし、短時間テスト用）
 run-light: compile ensure-redis kill-sim
 	@echo "UAVシミュレータを起動します（軽量モード）..."
+	@rm -rf $(RESULT_DIR_SIM) $(LOG_DIR_SIM)
 	@mkdir -p $(RESULT_DIR_SIM) $(LOG_DIR_SIM)
 	REDIS_PORT=$(REDIS_PORT_NUM) RESULT_DIR=$(RESULT_DIR_SIM) LOG_DIR=$(LOG_DIR_SIM) SIM_ID=$(SIM_ID) \
 		mvn exec:java -Dexec.mainClass="operator.BoundaryController"

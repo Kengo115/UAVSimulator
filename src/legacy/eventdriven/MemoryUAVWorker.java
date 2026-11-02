@@ -103,24 +103,39 @@ public class MemoryUAVWorker {
             + job.getClientId() + " UAV" + job.getUavId()
             + " (linkIndex=" + startIndex + ", link=" + fromNode + "→" + toNode + ")");
 
-        // 容量チェック + 消費
-        boolean acquired = capacityManager.tryConsumeCapacity(fromNode, toNode);
+        try {
+            // TOCTOU 競合修正:
+            // tryConsumeCapacity(失敗) → enqueue の間に
+            // onLinkPassed の dequeue(null) → recoverCapacity が割り込むと
+            // job が waitingManager に永遠に残留する（孤立）。
+            // リンク単位ロックで tryConsume と enqueue をアトミック化して防ぐ。
+            boolean acquired;
+            Object linkLock = capacityManager.getLinkLock(fromNode, toNode);
+            synchronized (linkLock) {
+                acquired = capacityManager.tryConsumeCapacity(fromNode, toNode);
+                if (!acquired) {
+                    // 容量不足 → 待機キューへ登録（ロック内で行うことが必須）
+                    job.startWaiting();
+                    waitingManager.enqueue(fromNode, toNode, job);
+                }
+            }
 
-        if (!acquired) {
-            // 容量不足 → 待機キューへ登録
-            job.startWaiting();
-            waitingManager.enqueue(fromNode, toNode, job);
-            LogManager.getInstance().log(
-                "[EventDrivenMode] Worker " + workerId + " client" + job.getClientId()
-                + " UAV" + job.getUavId() + " 容量不足、待機 (link=" + fromNode + "→" + toNode + ")");
-            System.out.printf("[EventDrivenMode] Worker %s: client%d UAV%d 容量不足 (%d→%d)%n",
-                workerId, job.getClientId(), job.getUavId(), fromNode, toNode);
-            return;
+            if (!acquired) {
+                LogManager.getInstance().log(
+                    "[EventDrivenMode] Worker " + workerId + " client" + job.getClientId()
+                    + " UAV" + job.getUavId() + " 容量不足、待機 (link=" + fromNode + "→" + toNode + ")");
+                System.out.printf("[EventDrivenMode] Worker %s: client%d UAV%d 容量不足 (%d→%d)%n",
+                    workerId, job.getClientId(), job.getUavId(), fromNode, toNode);
+                return;
+            }
+
+            // 飛行開始（MemoryFlightScheduler に委譲、即座に return）
+            MemoryFlightScheduler.getInstance().startFlight(job);
+            processedJobs.incrementAndGet();
+        } finally {
+            // dequeue から startFlight/enqueue 完了までのカウンタを解放
+            MemoryJobQueue.getInstance().markJobProcessed();
         }
-
-        // 飛行開始（MemoryFlightScheduler に委譲、即座に return）
-        MemoryFlightScheduler.getInstance().startFlight(job);
-        processedJobs.incrementAndGet();
     }
 
     // ─────────────────────────────────────────────────────────────────

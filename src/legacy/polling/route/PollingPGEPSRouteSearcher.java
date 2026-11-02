@@ -77,9 +77,6 @@ public class PollingPGEPSRouteSearcher extends BisectionalPressureGuidedEPSRoute
 
                 int u = pathArray[0];
                 int v = pathArray[1];
-                double minCapacity = link[u][v].getCapacity();
-                final int[] flowCounter = {0};
-
                 for (int f = 0; f < flow; f++) {
                     int currentUAVIndex;
                     synchronized (this) {
@@ -92,16 +89,14 @@ public class PollingPGEPSRouteSearcher extends BisectionalPressureGuidedEPSRoute
                     scheduler.schedule(() -> {
                         currentUAV.setPath(pathArray);
 
-                        if (flowCounter[0] < minCapacity) {
+                        // tryDecrementCapacity でチェックとデクリメントをアトミックに実行する。
+                        if (Link.tryDecrementBidirectional(link[u][v], link[v][u])) {
                             currentUAV.startTimer();
                             currentUAV.setFlyingLink(link[u][v]);
                             currentUAV.setPassedLink(link[u][v]);
                             synchronized (flyingUavQueue) {
                                 flyingUavQueue.add(currentUAV);
                             }
-                            link[u][v].decrementCapacity();
-                            link[v][u].decrementCapacity();
-                            flowCounter[0]++;
                             LogManager.getInstance().log(
                                     "[PollingMode] client" + currentUAV.getClientId()
                                     + " UAV" + currentUAV.getId()

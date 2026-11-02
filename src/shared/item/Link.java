@@ -72,8 +72,47 @@ public class Link {
         capacity--;
     }
 
+    /**
+     * 容量が 1 以上あれば 1 消費して true を返す。0 以下なら何もせず false を返す。
+     * check と decrement をアトミックに行い、並行スレッドによる負値化を防ぐ。
+     */
+    public synchronized boolean tryDecrementCapacity() {
+        if (capacity <= 0) return false;
+        capacity--;
+        return true;
+    }
+
     public synchronized void incrementCapacity() {
         capacity++;
+    }
+
+    /**
+     * 双方向リンクの容量をアトミックに検査・消費する。
+     *
+     * tryDecrementCapacity(A→B) + decrementCapacity(B→A) の非アトミックペアを置き換える。
+     * 反対方向同時進入による TOCTOU 競合（容量負値化デッドロック）を防ぐ。
+     *
+     * ロック取得順を System.identityHashCode の昇順に固定することで
+     * スレッド間デッドロックを防止する。
+     *
+     * @param forward 進行方向リンク (A→B)
+     * @param reverse 逆方向リンク (B→A)
+     * @return 両方向とも capacity >= 1 ならデクリメントして true、不足なら false
+     */
+    public static boolean tryDecrementBidirectional(Link forward, Link reverse) {
+        Link first  = System.identityHashCode(forward) <= System.identityHashCode(reverse)
+                      ? forward : reverse;
+        Link second = (first == forward) ? reverse : forward;
+        synchronized (first) {
+            synchronized (second) {
+                if (forward.capacity >= 1 && reverse.capacity >= 1) {
+                    forward.capacity--;
+                    reverse.capacity--;
+                    return true;
+                }
+                return false;
+            }
+        }
     }
     //飛行中のUAV数を返す
     public double getFlyingUAV() {
