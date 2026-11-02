@@ -1,4 +1,5 @@
 package operator;
+import shared.config.SimulationContext;
 import shared.redis.RedisConnectionManager;
 
 import shared.client.Client;
@@ -283,6 +284,7 @@ public class BoundaryController {
      */
     public static void setRouteSearchMethod(RouteSearchMethod method) {
         currentMethod = method;
+        syncSimulationContext();
     }
     
     /**
@@ -332,6 +334,7 @@ public class BoundaryController {
      */
     public static void setLargeScaleMode(boolean isLargeScale) {
         isLargeScaleMode = isLargeScale;
+        syncSimulationContext();
         LogManager.getInstance().log("Phase 7-1: シミュレーション規模を " + (isLargeScale ? "大規模" : "小規模") + " に設定しました");
     }
 
@@ -350,6 +353,7 @@ public class BoundaryController {
      */
     public static void setCustomScaleDir(String dir) {
         customScaleDir = dir;
+        syncSimulationContext();
     }
 
     /** MemoryMode: カスタムスケールディレクトリを取得する */
@@ -441,6 +445,19 @@ public class BoundaryController {
         }
 
         return null; // バリデーション通過
+    }
+
+    /**
+     * SimulationContext を現在の設定値で同期する。
+     * setLargeScaleMode / setCustomScaleDir / setRouteSearchMethod 変更時に呼び出す。
+     */
+    private static void syncSimulationContext() {
+        SimulationContext ctx = SimulationContext.getInstance();
+        ctx.setResultDir(getResultDir());
+        ctx.setLargeScaleMode(isLargeScaleMode);
+        if (server != null) {
+            ctx.setLinkAccessor(server);
+        }
     }
 
     /**
@@ -887,6 +904,7 @@ public class BoundaryController {
                 beaconCluster = new BeaconCluster(topologyData);
                 server = new ServerController(beaconCluster, topologyData);
                 server.initializeRouteSearchers();
+                syncSimulationContext();
                 boundaryController.setNetworkTopology();
 
                 // Redisワーカー初期化（FlightScheduler・AsyncUAVWorker・リンク容量）
@@ -1036,6 +1054,7 @@ public class BoundaryController {
 
             // 経路探索アルゴリズムを初期化
             server.initializeRouteSearchers();
+            syncSimulationContext();
 
             boundaryController.setNetworkTopology(); // ネットワークの初期化
 

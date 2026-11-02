@@ -1,7 +1,6 @@
 package shared.redis;
 
 import shared.item.UAVJob;
-import network_manager.redis.UAVEventChannels;
 
 import org.redisson.api.RDeque;
 import org.redisson.api.RedissonClient;
@@ -18,6 +17,9 @@ import shared.util.LogManager;
  * 経路をコピーして飛行開始する
  */
 public class PathWaitingManager {
+
+    /** Redis key prefix for path-waiting queues (same value as PATH_WAITING_QUEUE_PREFIX) */
+    private static final String PATH_WAITING_QUEUE_PREFIX = "waiting:path:";
 
     private RedissonClient client;
 
@@ -45,7 +47,7 @@ public class PathWaitingManager {
             return;
         }
 
-        String key = UAVEventChannels.getPathWaitingQueueKey(clientId);
+        String key = PATH_WAITING_QUEUE_PREFIX + clientId;
         RDeque<UAVJob> queue = client.getDeque(key);
         queue.addLast(job);
 
@@ -71,7 +73,7 @@ public class PathWaitingManager {
             return null;
         }
 
-        String key = UAVEventChannels.getPathWaitingQueueKey(clientId);
+        String key = PATH_WAITING_QUEUE_PREFIX + clientId;
         RDeque<UAVJob> queue = client.getDeque(key);
         UAVJob job = queue.pollFirst();
 
@@ -96,7 +98,7 @@ public class PathWaitingManager {
             return false;
         }
 
-        String key = UAVEventChannels.getPathWaitingQueueKey(clientId);
+        String key = PATH_WAITING_QUEUE_PREFIX + clientId;
         RDeque<UAVJob> queue = client.getDeque(key);
         return !queue.isEmpty();
     }
@@ -112,7 +114,7 @@ public class PathWaitingManager {
             return 0;
         }
 
-        String key = UAVEventChannels.getPathWaitingQueueKey(clientId);
+        String key = PATH_WAITING_QUEUE_PREFIX + clientId;
         RDeque<UAVJob> queue = client.getDeque(key);
         return queue.size();
     }
@@ -127,7 +129,7 @@ public class PathWaitingManager {
             return;
         }
 
-        String key = UAVEventChannels.getPathWaitingQueueKey(clientId);
+        String key = PATH_WAITING_QUEUE_PREFIX + clientId;
         RDeque<UAVJob> queue = client.getDeque(key);
         int count = queue.size();
         queue.clear();
@@ -146,7 +148,7 @@ public class PathWaitingManager {
             return;
         }
 
-        long deletedCount = client.getKeys().deleteByPattern(UAVEventChannels.PATH_WAITING_QUEUE_PREFIX + "*");
+        long deletedCount = client.getKeys().deleteByPattern(PATH_WAITING_QUEUE_PREFIX + "*");
         LogManager.getInstance().log(
             "Phase 4: 全経路待ちキューをクリア (削除キー数=" + deletedCount + ")"
         );
@@ -165,7 +167,7 @@ public class PathWaitingManager {
 
         int total = 0;
         try {
-            Iterable<String> keys = client.getKeys().getKeysByPattern(UAVEventChannels.PATH_WAITING_QUEUE_PREFIX + "*");
+            Iterable<String> keys = client.getKeys().getKeysByPattern(PATH_WAITING_QUEUE_PREFIX + "*");
             for (String key : keys) {
                 RDeque<UAVJob> queue = client.getDeque(key);
                 total += queue.size();

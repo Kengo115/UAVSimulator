@@ -1,8 +1,8 @@
 package shared.util;
 
-import operator.BoundaryController;
+import shared.config.LinkAccessor;
+import shared.config.SimulationContext;
 import shared.item.Link;
-import operator.controller.ServerController;
 
 import java.io.File;
 import java.io.FileWriter;
@@ -145,8 +145,8 @@ public class LinkStatusRecorder {
      */
     private synchronized void writeCongestionRateToCSV(int timeSeconds) throws IOException {
         if (congestionRateFilePath == null) {
-            // Phase 9: BoundaryController.getResultDir()を使用
-            String dirPath = BoundaryController.getResultDir() + "/link_status";
+            // Phase 9: SimulationContext.getInstance().getResultDir()を使用
+            String dirPath = SimulationContext.getInstance().getResultDir() + "/link_status";
 
             File dir = new File(dirPath);
             if (!dir.exists()) {
@@ -171,15 +171,15 @@ public class LinkStatusRecorder {
      * Phase 9: 環境変数RESULT_DIRに対応
      */
     private synchronized void writeSnapshotToCSV(long timestamp) throws IOException {
-        Link[][] links = ServerController.getLinkArray();
-        int nodeCount = ServerController.getNodeCount();
+        Link[][] links = SimulationContext.getInstance().getLinkAccessor().links();
+        int nodeCount = SimulationContext.getInstance().getLinkAccessor().nodeCount();
 
         if (links == null || nodeCount == 0) {
             return;
         }
 
-        // Phase 9: BoundaryController.getResultDir()を使用
-        String dirPath = BoundaryController.getResultDir() + "/snapshot";
+        // Phase 9: SimulationContext.getInstance().getResultDir()を使用
+        String dirPath = SimulationContext.getInstance().getResultDir() + "/snapshot";
 
         File dir = new File(dirPath);
         if (!dir.exists()) {
@@ -216,8 +216,8 @@ public class LinkStatusRecorder {
      * 全リンクの状態をリセット
      */
     private void resetAllLinkStatus() {
-        Link[][] links = ServerController.getLinkArray();
-        int nodeCount = ServerController.getNodeCount();
+        Link[][] links = SimulationContext.getInstance().getLinkAccessor().links();
+        int nodeCount = SimulationContext.getInstance().getLinkAccessor().nodeCount();
 
         if (links == null || nodeCount == 0) {
             return;
@@ -238,13 +238,13 @@ public class LinkStatusRecorder {
      * @param toNode 終点ノード
      */
     public void onLinkEnter(int fromNode, int toNode) {
-        Link link = ServerController.getLinkStatic(fromNode, toNode);
+        Link link = SimulationContext.getInstance().getLinkAccessor().link(fromNode, toNode);
         if (link != null) {
             link.incrementFlyingUAV();
             recordStatus(fromNode, toNode, link, "ENTER");
         }
         // 双方向リンク対応: 逆方向も更新
-        Link reverseLink = ServerController.getLinkStatic(toNode, fromNode);
+        Link reverseLink = SimulationContext.getInstance().getLinkAccessor().link(toNode, fromNode);
         if (reverseLink != null) {
             reverseLink.incrementFlyingUAV();
         }
@@ -256,13 +256,13 @@ public class LinkStatusRecorder {
      * @param toNode 終点ノード
      */
     public void onLinkExit(int fromNode, int toNode) {
-        Link link = ServerController.getLinkStatic(fromNode, toNode);
+        Link link = SimulationContext.getInstance().getLinkAccessor().link(fromNode, toNode);
         if (link != null) {
             link.decrementFlyingUAV();
             recordStatus(fromNode, toNode, link, "EXIT");
         }
         // 双方向リンク対応: 逆方向も更新
-        Link reverseLink = ServerController.getLinkStatic(toNode, fromNode);
+        Link reverseLink = SimulationContext.getInstance().getLinkAccessor().link(toNode, fromNode);
         if (reverseLink != null) {
             reverseLink.decrementFlyingUAV();
         }
@@ -275,13 +275,13 @@ public class LinkStatusRecorder {
      * @param toNode 終点ノード
      */
     public void onWaitingStart(int fromNode, int toNode) {
-        Link link = ServerController.getLinkStatic(fromNode, toNode);
+        Link link = SimulationContext.getInstance().getLinkAccessor().link(fromNode, toNode);
         if (link != null) {
             link.incrementWaitingUAV();
             recordStatus(fromNode, toNode, link, "WAIT_START");
         }
         // Phase 8-Fix: 双方向リンク対応（逆方向も更新）
-        Link reverseLink = ServerController.getLinkStatic(toNode, fromNode);
+        Link reverseLink = SimulationContext.getInstance().getLinkAccessor().link(toNode, fromNode);
         if (reverseLink != null) {
             reverseLink.incrementWaitingUAV();
         }
@@ -294,13 +294,13 @@ public class LinkStatusRecorder {
      * @param toNode 終点ノード
      */
     public void onWaitingEnd(int fromNode, int toNode) {
-        Link link = ServerController.getLinkStatic(fromNode, toNode);
+        Link link = SimulationContext.getInstance().getLinkAccessor().link(fromNode, toNode);
         if (link != null) {
             link.decrementWaitingUAV();
             recordStatus(fromNode, toNode, link, "WAIT_END");
         }
         // Phase 8-Fix: 双方向リンク対応（逆方向も更新）
-        Link reverseLink = ServerController.getLinkStatic(toNode, fromNode);
+        Link reverseLink = SimulationContext.getInstance().getLinkAccessor().link(toNode, fromNode);
         if (reverseLink != null) {
             reverseLink.decrementWaitingUAV();
         }
@@ -337,8 +337,8 @@ public class LinkStatusRecorder {
                                           int flying, int waiting, double initCapacity,
                                           double currentCapacity, double loadRate, String event) throws IOException {
         if (outputFilePath == null) {
-            // Phase 9: BoundaryController.getResultDir()を使用
-            String dirPath = BoundaryController.getResultDir() + "/link_status";
+            // Phase 9: SimulationContext.getInstance().getResultDir()を使用
+            String dirPath = SimulationContext.getInstance().getResultDir() + "/link_status";
 
             File dir = new File(dirPath);
             if (!dir.exists()) {
@@ -367,7 +367,7 @@ public class LinkStatusRecorder {
      * @return 負荷率（%）
      */
     public double getLinkLoadRate(int fromNode, int toNode) {
-        Link link = ServerController.getLinkStatic(fromNode, toNode);
+        Link link = SimulationContext.getInstance().getLinkAccessor().link(fromNode, toNode);
         if (link != null) {
             return link.getLoadRate();
         }
@@ -380,8 +380,8 @@ public class LinkStatusRecorder {
      * @return 平均負荷率（%）
      */
     public double getAverageLoadRate() {
-        Link[][] links = ServerController.getLinkArray();
-        int nodeCount = ServerController.getNodeCount();
+        Link[][] links = SimulationContext.getInstance().getLinkAccessor().links();
+        int nodeCount = SimulationContext.getInstance().getLinkAccessor().nodeCount();
 
         if (links == null || nodeCount == 0) {
             return 0.0;
@@ -419,8 +419,8 @@ public class LinkStatusRecorder {
      * @return 混雑リンク率（%）
      */
     public double getCongestedLinkRate(double threshold) {
-        Link[][] links = ServerController.getLinkArray();
-        int nodeCount = ServerController.getNodeCount();
+        Link[][] links = SimulationContext.getInstance().getLinkAccessor().links();
+        int nodeCount = SimulationContext.getInstance().getLinkAccessor().nodeCount();
 
         if (links == null || nodeCount == 0) {
             return 0.0;

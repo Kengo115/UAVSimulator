@@ -234,7 +234,7 @@ run: compile ensure-redis kill-sim
 	@rm -rf $(RESULT_DIR_SIM) $(LOG_DIR_SIM)
 	@mkdir -p $(RESULT_DIR_SIM) $(LOG_DIR_SIM)
 	REDIS_PORT=$(REDIS_PORT_NUM) RESULT_DIR=$(RESULT_DIR_SIM) LOG_DIR=$(LOG_DIR_SIM) SIM_ID=$(SIM_ID) \
-		MAVEN_OPTS="$(JVM_OPTS)" mvn exec:java -Dexec.mainClass="operator.BoundaryController"
+		MAVEN_OPTS="$(JVM_OPTS)" mvn exec:java -pl operator
 
 # シミュレータを実行（コンパイルなし）
 # 使用例: make run-quick SIM_ID=2
@@ -248,7 +248,7 @@ run-quick: ensure-redis kill-sim
 	@rm -rf $(RESULT_DIR_SIM) $(LOG_DIR_SIM)
 	@mkdir -p $(RESULT_DIR_SIM) $(LOG_DIR_SIM)
 	REDIS_PORT=$(REDIS_PORT_NUM) RESULT_DIR=$(RESULT_DIR_SIM) LOG_DIR=$(LOG_DIR_SIM) SIM_ID=$(SIM_ID) \
-		MAVEN_OPTS="$(JVM_OPTS)" mvn exec:java -Dexec.mainClass="operator.BoundaryController"
+		MAVEN_OPTS="$(JVM_OPTS)" mvn exec:java -pl operator
 
 # シミュレータを実行（メモリ制限なし、短時間テスト用）
 run-light: compile ensure-redis kill-sim
@@ -256,7 +256,7 @@ run-light: compile ensure-redis kill-sim
 	@rm -rf $(RESULT_DIR_SIM) $(LOG_DIR_SIM)
 	@mkdir -p $(RESULT_DIR_SIM) $(LOG_DIR_SIM)
 	REDIS_PORT=$(REDIS_PORT_NUM) RESULT_DIR=$(RESULT_DIR_SIM) LOG_DIR=$(LOG_DIR_SIM) SIM_ID=$(SIM_ID) \
-		mvn exec:java -Dexec.mainClass="operator.BoundaryController"
+		mvn exec:java -pl operator
 
 # =============================================================================
 # デバッグモード実行
@@ -282,7 +282,7 @@ run-debug: compile ensure-debug-redis
 	fi
 	@jps 2>/dev/null | awk '/BoundaryController/{print $$1}' | xargs -r kill 2>/dev/null || true
 	REDIS_PORT=$(DEBUG_REDIS_PORT) SIM_ID=1 DEBUG_MODE=true \
-		MAVEN_OPTS="$(JVM_OPTS)" mvn exec:java -Dexec.mainClass="operator.BoundaryController" & \
+		MAVEN_OPTS="$(JVM_OPTS)" mvn exec:java -pl operator & \
 	MVN_PID=$$!; \
 	echo $$MVN_PID > $(DEBUG_PID_FILE); \
 	wait $$MVN_PID; \
@@ -301,7 +301,7 @@ run-debug-quick: ensure-debug-redis
 	fi
 	@jps 2>/dev/null | awk '/BoundaryController/{print $$1}' | xargs -r kill 2>/dev/null || true
 	REDIS_PORT=$(DEBUG_REDIS_PORT) SIM_ID=1 DEBUG_MODE=true \
-		MAVEN_OPTS="$(JVM_OPTS)" mvn exec:java -Dexec.mainClass="operator.BoundaryController" & \
+		MAVEN_OPTS="$(JVM_OPTS)" mvn exec:java -pl operator & \
 	MVN_PID=$$!; \
 	echo $$MVN_PID > $(DEBUG_PID_FILE); \
 	wait $$MVN_PID; \

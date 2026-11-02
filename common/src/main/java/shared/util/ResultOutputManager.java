@@ -1,7 +1,7 @@
 package shared.util;
 
 import shared.client.Client;
-import operator.BoundaryController;
+import shared.config.SimulationContext;
 import shared.item.Beacon;
 import shared.item.BeaconCluster;
 import shared.item.Link;
@@ -27,10 +27,10 @@ public class ResultOutputManager {
      * @return ディレクトリパス
      */
     private static String getDirectoryPath(String baseDir, int runCounter) {
-        // Phase 9: BoundaryController.getResultDir()を使用して環境変数対応
+        // Phase 9: SimulationContext.getInstance().getResultDir()を使用して環境変数対応
         // runCounterは0始まりなので+1してclient1, client2, ...にする
         int clientNumber = runCounter + 1;
-        return BoundaryController.getResultDir() + "/" + baseDir + "/client" + clientNumber;
+        return SimulationContext.getInstance().getResultDir() + "/" + baseDir + "/client" + clientNumber;
     }
 
     /**
@@ -47,7 +47,7 @@ public class ResultOutputManager {
      */
     public static void outputToPajek(Client client, double eps, double Q_allFlow, int ct, Link[][] link, BeaconCluster beaconCluster, int node, int runCounter) throws IOException {
         // Phase 7-3: 大規模モードではpajek出力をスキップ
-        if (BoundaryController.isLargeScaleMode()) {
+        if (SimulationContext.getInstance().isLargeScaleMode()) {
             return;
         }
 
@@ -108,7 +108,7 @@ public class ResultOutputManager {
      */
     public static void outputToExcel(Client client, int ct, Link[][] link, int node, int runCounter, double inflow) throws IOException {
         // Phase 7-3: 大規模モードではflow出力をスキップ
-        if (BoundaryController.isLargeScaleMode()) {
+        if (SimulationContext.getInstance().isLargeScaleMode()) {
             return;
         }
 
@@ -179,7 +179,7 @@ public class ResultOutputManager {
      */
     public static void outputToTxt(Client client, int ct, Link[][] link, int node, int runCounter, double[][] pressureCoefficient, double[] tubePressure, double inflow) throws IOException {
         // Phase 7-3: 大規模モードではstatus出力をスキップ
-        if (BoundaryController.isLargeScaleMode()) {
+        if (SimulationContext.getInstance().isLargeScaleMode()) {
             return;
         }
 
@@ -241,7 +241,7 @@ public class ResultOutputManager {
      */
     public static void outputIterationSourcePressure(int iteration, double sourcePressure, int runCounter) throws IOException {
         // Phase 7-3: 大規模モードではiteration出力をスキップ
-        if (BoundaryController.isLargeScaleMode()) {
+        if (SimulationContext.getInstance().isLargeScaleMode()) {
             return;
         }
 
@@ -278,7 +278,7 @@ public class ResultOutputManager {
      */
     public static void outputIterationFlow(int iteration, double flowValue, int runCounter) throws IOException {
         // Phase 7-3: 大規模モードではiteration出力をスキップ
-        if (BoundaryController.isLargeScaleMode()) {
+        if (SimulationContext.getInstance().isLargeScaleMode()) {
             return;
         }
 
@@ -316,7 +316,7 @@ public class ResultOutputManager {
      */
     public static void outputRouteToExcel(Client client, int ct, Link[][] link, int runCounter) throws IOException {
         // Phase 7-3: 大規模モードではrute出力をスキップ（小規模テスト用のハードコードされた経路出力）
-        if (BoundaryController.isLargeScaleMode()) {
+        if (SimulationContext.getInstance().isLargeScaleMode()) {
             return;
         }
 
@@ -588,8 +588,8 @@ public class ResultOutputManager {
      * Phase 11: avg_real_flight_time, avg_staying_time, avg_path_wait_time を追加
      */
     public static void outputAverageFlightStatus() {
-        // Phase 9: BoundaryController.getResultDir()を使用
-        String timeDirPath = BoundaryController.getResultDir() + "/time";
+        // Phase 9: SimulationContext.getInstance().getResultDir()を使用
+        String timeDirPath = SimulationContext.getInstance().getResultDir() + "/time";
 
         File timeDir = new File(timeDirPath);
         if (!timeDir.exists() || !timeDir.isDirectory()) {

@@ -16,6 +16,7 @@ import operator.route.PhysarumSolverRouteSearcher;
 import operator.route.RouteSearcher;
 import operator.route.StepControlledPressureGuidedEPSRouteSearcher;
 import operator.route.SigmoidBisectionalPGEPSRouteSearcher;
+import shared.config.LinkAccessor;
 import shared.redis.LinkCapacityManager;
 import operator.scheduler.SearcherRetryManager;
 import shared.util.LogManager;
@@ -28,7 +29,7 @@ import java.io.IOException;
 /**
  * サーバー側の処理を制御するコントローラークラス
  */
-public class ServerController {
+public class ServerController implements LinkAccessor {
 
     // 定数
     private static final double INF = 10000.0;
@@ -175,6 +176,23 @@ public class ServerController {
      * @return ノード数
      */
     public static int getNodeCount() {
+        return node;
+    }
+
+    // --- LinkAccessor interface implementation ---
+
+    @Override
+    public Link[][] links() {
+        return link;
+    }
+
+    @Override
+    public Link link(int from, int to) {
+        return getLinkStatic(from, to);
+    }
+
+    @Override
+    public int nodeCount() {
         return node;
     }
 

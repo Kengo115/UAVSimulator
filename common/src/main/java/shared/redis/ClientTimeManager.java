@@ -1,6 +1,6 @@
 package shared.redis;
 
-import operator.BoundaryController;
+import shared.config.SimulationContext;
 import shared.util.LogManager;
 
 import java.io.File;
@@ -132,7 +132,7 @@ public class ClientTimeManager {
      */
     private void writeClientTimeCSV(int clientId, int uavCount, double elapsedSeconds) throws IOException {
         // 現在の経路探索手法に基づいてディレクトリパスを作成
-        String dirPath = BoundaryController.getResultDir() + "/time";
+        String dirPath = SimulationContext.getInstance().getResultDir() + "/time";
 
         // ディレクトリが存在しない場合は作成
         File dir = new File(dirPath);
