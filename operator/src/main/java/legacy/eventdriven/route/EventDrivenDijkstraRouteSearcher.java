@@ -2,6 +2,7 @@ package legacy.eventdriven.route;
 
 import legacy.eventdriven.MemoryJobQueue;
 import operator.controller.ServerController;
+import operator.BoundaryController;
 import operator.route.DijkstraRouteSearcher;
 import shared.client.Client;
 import shared.item.BeaconCluster;
@@ -66,6 +67,7 @@ public class EventDrivenDijkstraRouteSearcher extends DijkstraRouteSearcher {
             double uavSpeed = uav.getSpeed();
             final int finalF = f;
 
+            long delaySeconds = BoundaryController.isBenchmarkMode() ? 0 : finalF * 2;
             enqueueScheduler.schedule(() -> {
                 UAVJob job = new UAVJob(
                     uavId, clientId, path, uavSpeed,
@@ -85,11 +87,12 @@ public class EventDrivenDijkstraRouteSearcher extends DijkstraRouteSearcher {
                     LogManager.getInstance().error(
                         "[EventDrivenMode] route.csv 書き込みエラー (UAV" + uavId + ")", e);
                 }
-            }, (long) finalF * 2, TimeUnit.SECONDS);
+            }, delaySeconds, TimeUnit.SECONDS);
         }
 
         enqueueScheduler.shutdown();
-        LogManager.getInstance().log("[EventDrivenMode] 全" + requiredUAVs + "件のジョブを2秒間隔でスケジュール (Dijkstra)");
+        LogManager.getInstance().log("[EventDrivenMode] 全" + requiredUAVs + "件のジョブを" +
+            (BoundaryController.isBenchmarkMode() ? "即時" : "2秒間隔で") + "スケジュール (Dijkstra)");
     }
 
     /**

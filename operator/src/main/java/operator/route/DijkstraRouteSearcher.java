@@ -215,7 +215,8 @@ public class DijkstraRouteSearcher implements RouteSearcher {
             double uavSpeed = uav.getSpeed();
             final int finalF = f;
 
-            // 2秒間隔でジョブ投入をスケジュール
+            // ベンチマークモード: 即時投入、通常モード: 2秒間隔
+            long delaySeconds = BoundaryController.isBenchmarkMode() ? 0 : finalF * 2;
             enqueueScheduler.schedule(() -> {
                 // UAVJobを作成（投入時刻を開始時刻として設定）
                 UAVJob job = new UAVJob(
@@ -242,10 +243,11 @@ public class DijkstraRouteSearcher implements RouteSearcher {
                 } catch (IOException e) {
                     LogManager.getInstance().error("Phase 7-2: 経路割り当て記録エラー", e);
                 }
-            }, finalF * 2, TimeUnit.SECONDS);
+            }, delaySeconds, TimeUnit.SECONDS);
         }
 
-        LogManager.getInstance().log("Phase 3b-6: 全" + requiredUAVs + "件のジョブを2秒間隔でスケジュールしました");
+        LogManager.getInstance().log("Phase 3b-6: 全" + requiredUAVs + "件のジョブを" +
+            (BoundaryController.isBenchmarkMode() ? "即時" : "2秒間隔で") + "スケジュールしました");
 
         // Phase 8-Fix: ScheduledExecutorServiceをシャットダウン
         // shutdown()を呼ぶと新しいタスクは受け付けなくなるが、

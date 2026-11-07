@@ -91,6 +91,13 @@ public class BoundaryController {
 
     // practice.net パスは routeRequest() 内で動的に生成（コンテナ/ローカル両対応）
 
+    // ベンチマークモード: bench1 実行中は true（UAV投入間隔を0にする等）
+    private static volatile boolean benchmarkMode = false;
+
+    public static boolean isBenchmarkMode() {
+        return benchmarkMode;
+    }
+
     private static int trial = 5;
 
     // ネットワークトポロジーを設定する関数
@@ -988,23 +995,24 @@ public class BoundaryController {
 
         // 倍速選択
         System.out.println("\n倍速を選択してください:");
-        System.out.println("  1: 5倍速    (理論: 720000 ms)");
-        System.out.println("  2: 10倍速   (理論: 360000 ms)");
-        System.out.println("  3: 50倍速   (理論: 72000 ms)");
-        System.out.println("  4: 100倍速  (理論: 36000 ms)");
-        System.out.println("  5: 500倍速  (理論: 7200 ms)");
-        System.out.println("  6: 1000倍速 (理論: 3600 ms)");
-        int cfChoice = 3; // デフォルト: 50倍速
+        System.out.println("  1: 1倍速    (理論: 3600000 ms)  ※基準");
+        System.out.println("  2: 5倍速    (理論: 720000 ms)");
+        System.out.println("  3: 10倍速   (理論: 360000 ms)");
+        System.out.println("  4: 50倍速   (理論: 72000 ms)");
+        System.out.println("  5: 100倍速  (理論: 36000 ms)");
+        System.out.println("  6: 500倍速  (理論: 7200 ms)");
+        System.out.println("  7: 1000倍速 (理論: 3600 ms)");
+        int cfChoice = 4; // デフォルト: 50倍速
         try {
             String input = benchReader.readLine();
             if (input != null && !input.trim().isEmpty()) {
                 cfChoice = Integer.parseInt(input.trim());
-                if (cfChoice < 1 || cfChoice > 6) cfChoice = 3;
+                if (cfChoice < 1 || cfChoice > 7) cfChoice = 4;
             }
         } catch (NumberFormatException e) {
             System.out.println("無効な入力です。50倍速を使用します。");
         }
-        final double[] cfValues = {5, 10, 50, 100, 500, 1000};
+        final double[] cfValues = {1, 5, 10, 50, 100, 500, 1000};
         double benchCF = cfValues[cfChoice - 1];
 
         System.out.println("\n--- 設定確認 ---");
@@ -1014,6 +1022,9 @@ public class BoundaryController {
         System.out.println("  コンテナモード: " + containerMode);
 
         BoundaryController boundaryController = new BoundaryController();
+
+        // ベンチマークモード有効化（UAV投入間隔0等）
+        benchmarkMode = true;
 
         // ログ無効
         setLoggingMode(LoggingMode.DISABLED);
@@ -1214,18 +1225,32 @@ public class BoundaryController {
         // 非同期ルートリクエストExecutorの完了を待機
         shutdownRouteRequestExecutor();
 
+        long routeElapsedMs = System.currentTimeMillis() - loopWallClockStart;
+        System.out.println("[bench1] ループ完了: " + loopElapsedMs + " ms, 経路探索完了: " + routeElapsedMs + " ms");
+
+        // ドレイン: 全UAV飛行完了を待機
+        System.out.println("[bench1] ドレイン待機開始...");
+        if (benchWorkerMode == WorkerMode.REDIS) {
+            waitForRedisDrain();
+        } else if (benchWorkerMode == WorkerMode.MEMORY_EVENT) {
+            EventDrivenMemorySimulator.getInstance().waitForDrain();
+        } else if (benchWorkerMode == WorkerMode.MEMORY_POLLING) {
+            PollingMemorySimulator.getInstance().waitForDrain();
+        }
+
         long totalElapsedMs = System.currentTimeMillis() - loopWallClockStart;
 
         // パフォーマンスサンプラー停止
         perfSampler.running = false;
 
-        // === 結果出力（ドレインはしない） ===
+        // === 結果出力 ===
         System.out.println("\n=== bench1 結果 ===");
         System.out.println("  圧縮倍率: " + (int) compressionFactor + "x");
         System.out.println("  ワーカーモード: " + benchWorkerMode.getName());
         System.out.println("  理論wall-clock: " + theoreticalMs + " ms");
         System.out.println("  ループ経過: " + loopElapsedMs + " ms");
-        System.out.println("  ループ+非同期完了: " + totalElapsedMs + " ms");
+        System.out.println("  経路探索完了: " + routeElapsedMs + " ms");
+        System.out.println("  全UAV完了(drain込): " + totalElapsedMs + " ms");
         System.out.println("  クライアント数: " + schedule.size());
         System.out.println("  総UAV数: " + statController.getTotalUavCount());
         System.out.println("  ピークメモリ: " + String.format("%.1f", perfSampler.getPeakMemoryMB()) + " MB");
@@ -1235,14 +1260,15 @@ public class BoundaryController {
         boolean isNewFile = !new File(benchCsvPath).exists();
         try (FileWriter fw = new FileWriter(benchCsvPath, true)) {
             if (isNewFile) {
-                fw.write("mode,compressionFactor,theoreticalMs,loopElapsedMs,totalElapsedMs,"
+                fw.write("mode,compressionFactor,theoreticalMs,loopElapsedMs,routeElapsedMs,totalElapsedMs,"
                     + "clients,totalUAVs,peakMemoryMB,avgCpuPercent\n");
             }
-            fw.write(String.format("%s,%d,%d,%d,%d,%d,%d,%.1f,%.1f\n",
+            fw.write(String.format("%s,%d,%d,%d,%d,%d,%d,%d,%.1f,%.1f\n",
                 benchWorkerMode.getName().replaceAll("[（）]", ""),
                 (int) compressionFactor,
                 theoreticalMs,
                 loopElapsedMs,
+                routeElapsedMs,
                 totalElapsedMs,
                 schedule.size(),
                 statController.getTotalUavCount(),
@@ -1251,14 +1277,15 @@ public class BoundaryController {
         }
         System.out.println("  結果CSV: " + benchCsvPath);
 
-        // Redis commandstats (after) — 差分出力
+        // Redis commandstats (after) — ドレイン完了後に差分出力
         if (benchWorkerMode == WorkerMode.REDIS && cmdStatsBefore != null) {
             java.util.Map<String, long[]> cmdStatsAfter = fetchRedisCommandStats();
             String statsCsvPath = RESULT_BASE_DIR + "/bench1_commandstats_cf" + (int) compressionFactor + ".csv";
             writeCommandStatsDiff(cmdStatsBefore, cmdStatsAfter, statsCsvPath, statController.getTotalUavCount());
         }
 
-        // クリーンアップ（ドレインなし）
+        // クリーンアップ
+        benchmarkMode = false;
         LinkStatusRecorder.getInstance().stopSimulation();
         if (currentWorkerMode == WorkerMode.REDIS) {
             shutdownRedisWorker();

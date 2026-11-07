@@ -1,5 +1,6 @@
 package legacy.polling.route;
 
+import operator.BoundaryController;
 import operator.controller.ServerController;
 import operator.route.DijkstraRouteSearcher;
 import shared.client.Client;
@@ -54,6 +55,7 @@ public class PollingDijkstraRouteSearcher extends DijkstraRouteSearcher {
         for (int f = 0; f < requiredUAVs; f++) {
             Uav currentUAV = client.getFlow().getUav(f);
             final int finalF = f;
+            long delaySeconds = BoundaryController.isBenchmarkMode() ? 0 : finalF * 2;
             scheduler.schedule(() -> {
                 currentUAV.setPath(path.clone());
 
@@ -84,7 +86,7 @@ public class PollingDijkstraRouteSearcher extends DijkstraRouteSearcher {
                             + " UAV" + currentUAV.getId()
                             + " 容量不足、待機 (" + u + "→" + v + ")");
                 }
-            }, (long) finalF * 2, TimeUnit.SECONDS);
+            }, delaySeconds, TimeUnit.SECONDS);
         }
 
         // スケジューラをバックグラウンドで動作させる（デーモンスレッド）

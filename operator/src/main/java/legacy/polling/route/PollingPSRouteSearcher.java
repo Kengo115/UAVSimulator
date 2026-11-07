@@ -1,5 +1,6 @@
 package legacy.polling.route;
 
+import operator.BoundaryController;
 import operator.controller.ServerController;
 import operator.route.PhysarumSolverRouteSearcher;
 import shared.client.Client;
@@ -85,6 +86,7 @@ public class PollingPSRouteSearcher extends PhysarumSolverRouteSearcher {
                     }
                     Uav currentUAV = client.getFlow().getUav(currentUAVIndex);
                     final int finalF = f;
+                    long delaySeconds = BoundaryController.isBenchmarkMode() ? 0 : finalF * 2;
 
                     scheduler.schedule(() -> {
                         currentUAV.setPath(pathArray);
@@ -115,7 +117,7 @@ public class PollingPSRouteSearcher extends PhysarumSolverRouteSearcher {
                                     + " 容量不足、待機 (" + u + "→" + v + ")");
                         }
                         latch.countDown();
-                    }, (long) finalF * 2, TimeUnit.SECONDS);
+                    }, delaySeconds, TimeUnit.SECONDS);
                 }
             } else {
                 flowAvailable = false;
