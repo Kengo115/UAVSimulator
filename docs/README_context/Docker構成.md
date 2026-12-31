@@ -193,11 +193,152 @@ make docker-run SIM_ID=2    # プロジェクト: uav-sim-2, Redis:6380
 
 ---
 
-## ネットワーク
+## ネットワーク（Docker ブリッジの仕組み）
 
-- ブリッジネットワーク `uav-network` を使用
-- コンテナ間はサービス名で名前解決（`redis`, `operator`, `network-manager`）
-- Operator/NetworkManager からは `REDIS_HOST=redis` でRedisに接続
+### 全体像
+
+本プロジェクトでは，3つのコンテナ（Operator, NetworkManager, Redis）が同一の物理ホスト上で動作する．
+コンテナ同士は別プロセスであり，通信には TCP/IP を使う．
+しかし物理的なLANケーブルや外部ルータは存在しないため，Docker が**ホストのカーネル内に仮想的なネットワーク**を構築して通信を仲介する．
+これが「Docker ブリッジネットワーク」である．
+
+### 物理ネットワークとの対比
+
+理解しやすいように，まず物理的なネットワークと対比する．
+
+**物理ネットワークの場合:**
+
+```
+[PC-A] ── LANケーブル ──→ [スイッチ] ←── LANケーブル ── [PC-B]
+  │                          │                           │
+ NIC                     ポート群                        NIC
+(eth0)                  (L2転送)                       (eth0)
+```
+
+- 各 PC は物理 NIC（ネットワークカード）を持つ
+- スイッチは MAC アドレスを見てフレームを転送する L2 装置
+- PC-A が PC-B と通信するとき，PC-A は「スイッチに接続している」意識はない
+- PC-A は単に PC-B の IP アドレスに向けて TCP ソケットを開く
+- スイッチがフレームを適切なポートに転送してくれるので通信が成立する
+
+**Docker ブリッジの場合:**
+
+```
+[Operator コンテナ]                              [Redis コンテナ]
+  │                                                │
+ veth (仮想NIC)                                   veth (仮想NIC)
+  │                                                │
+  └──── br-xxxx (仮想ブリッジ = 仮想スイッチ) ─────┘
+              ホストカーネル内
+```
+
+- 各コンテナは **veth**（仮想NIC）を持つ．物理 NIC の代わり
+- **仮想ブリッジ** `br-xxxx` は，物理スイッチの代わり
+- 全てカーネル内のソフトウェアとして実現されており，物理機器は不要
+
+つまり Docker ブリッジネットワークとは，「物理ネットワークの PC + NIC + スイッチ」を，カーネル内のソフトウェアで再現したものである．
+
+### veth（Virtual Ethernet）とは
+
+veth は**仮想的なLANケーブル付きNIC**である．必ずペアで作られる:
+
+```
+コンテナ内:   eth0  ←──── veth ペア ────→  vethXXX  :ホスト側（ブリッジに接続）
+```
+
+- 片方のveth端がコンテナ内に `eth0` として見える
+- もう片方がホスト側で仮想ブリッジ `br-xxxx` に接続される
+- コンテナ内のアプリケーション（Java等）からは，`eth0` は普通のNICに見える
+- `eth0` に送ったパケットは veth ペアを通じてブリッジに届き，ブリッジが宛先コンテナの veth に転送する
+
+### 本プロジェクトでの具体的な通信経路
+
+`docker-compose.yml` で `uav-network` (driver: bridge) を定義している．
+Docker Compose が起動時に以下を自動構築する:
+
+```
+┌─ Operator コンテナ ───────┐  ┌─ NetworkManager コンテナ ─┐  ┌─ Redis コンテナ ────┐
+│  Redisson (Javaライブラリ) │  │  Redisson                 │  │  redis-server       │
+│    │                      │  │    │                       │  │    │  (port 6379)    │
+│    │ TCP connect          │  │    │ TCP connect           │  │    │ TCP listen      │
+│    ▼                      │  │    ▼                       │  │    ▼                 │
+│  eth0 (172.18.0.4)        │  │  eth0 (172.18.0.3)         │  │  eth0 (172.18.0.2)  │
+└────┬──────────────────────┘  └────┬───────────────────────┘  └────┬─────────────────┘
+     │ veth ペア                     │ veth ペア                     │ veth ペア
+     ▼                              ▼                              ▼
+ ┌───────────────────────────────────────────────────────────────────────┐
+ │                    br-xxxx (仮想ブリッジ = uav-network)               │
+ │                         ホストカーネル内                              │
+ └───────────────────────────────────────────────────────────────────────┘
+```
+
+例: Operator が Redis に `GET link:0:1:capacity` を送る場合:
+
+```
+1. Redisson が TCP ソケットで redis:6379 に接続
+   → Docker 内蔵 DNS が "redis" を 172.18.0.2 に解決
+2. TCP パケットが Operator の eth0 (veth) に送出される
+3. veth ペアを通じてホスト側の仮想ブリッジ br-xxxx に到達
+4. ブリッジが宛先 172.18.0.2 の MAC アドレスを見て
+   Redis コンテナの veth ペアに転送
+5. Redis コンテナ内の eth0 でパケットを受信
+6. redis-server がコマンドを処理し，応答を同じ経路で返す
+```
+
+このように，アプリケーション（Redisson）は「TCP で IP:ポートに接続する」という通常のネットワーク通信を行うだけであり，veth やブリッジの存在を意識しない．Docker がカーネルレベルでパケット転送を行う．
+
+### Redisson とは
+
+Redisson は Java 用の Redis クライアントライブラリである（本プロジェクトでは v3.24.3 を使用）．
+
+```
+Java アプリケーション
+    │
+    ▼
+Redisson クライアント
+    │  ・RBlockingQueue<UAVJob>  → Redis の RPUSH/BLPOP に変換
+    │  ・RScript.eval()          → Redis の EVAL に変換
+    │  ・RAtomicDouble.get()     → Redis の GET に変換
+    │  ・RTopic.publish()        → Redis の PUBLISH に変換
+    │
+    ▼
+TCP ソケット (redis:6379)
+    │
+    ▼
+Docker ブリッジ経由で Redis コンテナへ
+```
+
+Redisson は Java オブジェクト（`RBlockingQueue`, `RAtomicDouble` 等）として Redis のデータ構造を扱えるようにするラッパーであり，内部的にはそれぞれを対応する Redis コマンド（RPUSH, GET, EVAL 等）に変換して TCP で送信している．
+
+### インメモリ方式との通信経路の違い
+
+| | インメモリ（ED / PL） | Redis 方式 |
+|---|---|---|
+| プロセス構成 | 単一 JVM | 3 コンテナ（別プロセス） |
+| 容量操作 | `synchronized` ブロック（ナノ秒） | EVAL → TCP → veth → ブリッジ → veth → redis-server（マイクロ秒〜） |
+| ジョブ受け渡し | Java のメソッド呼び出し | RPUSH/BLPOP → TCP 往復 |
+| 完了通知 | コールバック（関数呼び出し） | PUBLISH → TCP → SUBSCRIBE |
+
+Redis 方式では**全ての通信が TCP/IP 経由**のため，各コマンドにカーネルのネットワークスタック処理（パケット生成・veth 転送・ブリッジ転送・パケット受信）のオーバーヘッドが加わる．
+
+### commandstats で計測されるもの・されないもの
+
+Redis の `INFO commandstats` が返す `usec` は，**redis-server プロセス内でコマンドを実行した時間**のみを計測する:
+
+```
+Operator [Redisson]                Redis コンテナ
+    │                                 │
+    │── TCP送信 ──→ (ブリッジ転送) ──→│  ← ここは usec に含まれない
+    │                                 │── コマンド実行 ──│  ← ここが usec
+    │                                 │                  │
+    │←── TCP応答 ── (ブリッジ転送) ──│  ← ここも usec に含まれない
+    │                                 │
+    ├─ ネットワーク往復（転送）─────────┤  ← 未計測
+    ├─ Redis 内キュー待ち ─────────────┤  ← 未計測
+    └─ usec に含まれるのはサーバ内処理のみ
+```
+
+論文で「転送と待ち合わせの内訳は本稿では計測していない」と述べているのは，この TCP 往復時間と Redis 内のコマンドキュー待ち時間を指す．
 
 ---
 

@@ -1361,3 +1361,32 @@ docker-down-all:
 # 使用例: make docker-logs SIM_ID=2
 docker-logs:
 	$(DOCKER_COMPOSE) logs -f
+
+# =============================================================================
+# bench1 自動実験（3スクリプト: Redis / Mem_poll / Mem_event）
+# =============================================================================
+BENCH1_DIR := src/bench
+
+# 全 bench1 スクリプトを停止
+bench1-stop:
+	@echo "bench1 自動実験を停止します..."
+	@# 1. PIDファイル経由でスクリプトを停止
+	@for name in redis mem_poll mem_event; do \
+		pidfile="$(BENCH1_DIR)/.bench1_$${name}.pid"; \
+		if [ -f "$$pidfile" ]; then \
+			PID=$$(cat "$$pidfile"); \
+			echo "  [$$name] PID $$PID を停止..."; \
+			kill $$PID 2>/dev/null || true; \
+			rm -f "$$pidfile"; \
+		fi; \
+	done
+	@sleep 1
+	@# 2. uav-sim- プロジェクトの全 Docker コンテナを強制停止
+	@for cid in $$(docker ps -q --filter "name=uav-sim-" 2>/dev/null); do \
+		echo "  Docker container $$cid を停止..."; \
+		docker kill $$cid 2>/dev/null || true; \
+	done
+	@docker rm $$(docker ps -aq --filter "name=uav-sim-" 2>/dev/null) 2>/dev/null || true
+	@# 3. bench1 関連の JVM プロセスを停止（mvn exec:java 経由の Launcher プロセス）
+	@ps -eo pid,args 2>/dev/null | awk '/mvn.*exec:java.*-pl operator/ && !/awk/{print $$1}' | xargs -r kill 2>/dev/null || true
+	@echo "✓ bench1 停止完了"

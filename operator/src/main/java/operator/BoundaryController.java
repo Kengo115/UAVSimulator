@@ -1002,18 +1002,38 @@ public class BoundaryController {
         System.out.println("  5: 100倍速  (理論: 36000 ms)");
         System.out.println("  6: 500倍速  (理論: 7200 ms)");
         System.out.println("  7: 1000倍速 (理論: 3600 ms)");
+        System.out.println("  8: 任意倍率 (1〜10000)");
         int cfChoice = 4; // デフォルト: 50倍速
         try {
             String input = benchReader.readLine();
             if (input != null && !input.trim().isEmpty()) {
                 cfChoice = Integer.parseInt(input.trim());
-                if (cfChoice < 1 || cfChoice > 7) cfChoice = 4;
+                if (cfChoice < 1 || cfChoice > 8) cfChoice = 4;
             }
         } catch (NumberFormatException e) {
             System.out.println("無効な入力です。50倍速を使用します。");
         }
-        final double[] cfValues = {1, 5, 10, 50, 100, 500, 1000};
-        double benchCF = cfValues[cfChoice - 1];
+        double benchCF;
+        if (cfChoice == 8) {
+            System.out.println("圧縮倍率を入力してください (1〜10000):");
+            benchCF = 50;
+            try {
+                String customInput = benchReader.readLine();
+                if (customInput != null && !customInput.trim().isEmpty()) {
+                    int parsed = Integer.parseInt(customInput.trim());
+                    if (parsed >= 1 && parsed <= 10000) {
+                        benchCF = parsed;
+                    } else {
+                        System.out.println("範囲外です。デフォルト 50 を使用します。");
+                    }
+                }
+            } catch (NumberFormatException e) {
+                System.out.println("無効な入力です。デフォルト 50 を使用します。");
+            }
+        } else {
+            final double[] cfValues = {1, 5, 10, 50, 100, 500, 1000};
+            benchCF = cfValues[cfChoice - 1];
+        }
 
         System.out.println("\n--- 設定確認 ---");
         System.out.println("  ワーカーモード: " + benchWorkerMode.getName());
@@ -1051,9 +1071,23 @@ public class BoundaryController {
         syncSimulationContext();
         boundaryController.setNetworkTopology();
 
-        // 経路探索手法: Dijkstra固定
-        setRouteSearchMethod(RouteSearchMethod.DIJKSTRA);
-        System.out.println("  経路探索: Dijkstra");
+        // 経路探索手法を選択
+        System.out.println("経路探索手法を選択してください:");
+        System.out.println("  1: Dijkstra");
+        System.out.println("  2: PS");
+        System.out.println("  6: Bisectional PG-EPS");
+        int methodChoice = 1; // デフォルト: Dijkstra
+        try {
+            String methodInput = benchReader.readLine();
+            if (methodInput != null && !methodInput.trim().isEmpty()) {
+                methodChoice = Integer.parseInt(methodInput.trim());
+            }
+        } catch (NumberFormatException e) {
+            System.out.println("無効な入力です。Dijkstraを使用します。");
+        }
+        RouteSearchMethod benchMethod = RouteSearchMethod.fromId(methodChoice);
+        setRouteSearchMethod(benchMethod);
+        System.out.println("  経路探索: " + benchMethod.getName());
 
         // ワーカー初期化
         setWorkerMode(benchWorkerMode);
@@ -1382,6 +1416,7 @@ public class BoundaryController {
         if ("bench1".equals(benchMode)) {
             try {
                 runBenchmark1();
+                System.exit(0);
             } catch (Exception e) {
                 System.err.println("ベンチマーク実行失敗: " + e.getMessage());
                 e.printStackTrace();

@@ -452,10 +452,14 @@ public class LinkCapacityManager {
             long startTime = System.currentTimeMillis();
 
             // Phase 1: 有効なリンクのリストを収集
+            // initializeCapacitiesToRedis() と同じ条件でフィルタし、
+            // Redisにキーが存在する実トポロジリンクのみを対象とする
             List<int[]> validLinks = new ArrayList<>();
             for (int i = 0; i < node; i++) {
                 for (int j = 0; j < node; j++) {
-                    if (link[i][j].getL_tubeLength() != Double.POSITIVE_INFINITY) {
+                    if (link[i][j].getL_tubeLength() > 0 &&
+                        link[i][j].getL_tubeLength() != Double.POSITIVE_INFINITY &&
+                        link[i][j].getInitCapacity() > 0) {
                         validLinks.add(new int[]{i, j});
                     }
                 }

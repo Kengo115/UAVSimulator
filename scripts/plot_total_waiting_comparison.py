@@ -29,26 +29,20 @@ def setup_style():
     plt.rcParams['xtick.direction'] = 'in'
     plt.rcParams['ytick.direction'] = 'in'
 
-    target_fonts = [
-        'IPAexGothic', 'IPAGothic', 'Noto Sans CJK JP', 'Noto Sans JP',
-        'Hiragino Maru Gothic Pro', 'Hiragino Kaku Gothic ProN',
-        'Yu Gothic', 'MS Gothic', 'Meiryo', 'DejaVu Sans'
-    ]
-    available_fonts = set(f.name for f in fm.fontManager.ttflist)
-    for font_name in target_fonts:
-        if font_name in available_fonts:
-            plt.rcParams['font.family'] = 'sans-serif'
-            plt.rcParams['font.sans-serif'] = [font_name] + plt.rcParams['font.sans-serif']
-            break
+    plt.rcParams['font.family'] = 'sans-serif'
+    plt.rcParams['font.sans-serif'] = ['IPAexGothic', 'DejaVu Sans']
     plt.rcParams['axes.unicode_minus'] = False
+    plt.rcParams['pdf.fonttype'] = 42
+    plt.rcParams['ps.fonttype'] = 42
     plt.rcParams['agg.path.chunksize'] = 10000
 
 
 setup_style()
 
 FONT_SIZE_LABEL  = 34
+FONT_SIZE_LABEL_Y = 41   # 「待機UAV数」は短いため1.2倍で視覚的に揃える
 FONT_SIZE_TICK   = 29
-FONT_SIZE_LEGEND = 22
+FONT_SIZE_LEGEND = 29
 LINE_WIDTH       = 3.0
 COLORS = ['#3498db', '#e74c3c', '#2ecc71', '#9b59b6', '#f39c12', '#1abc9c', '#e91e63', '#795548']
 
@@ -216,7 +210,7 @@ def plot_comparison(all_data, log_scale, x_max, x_interval, y_min, y_max, y_inte
             x_data_max = ts_max
 
     # X軸
-    ax.set_xlabel('シミュレーション時間 (s)', fontsize=FONT_SIZE_LABEL, fontweight='bold', color='black')
+    ax.set_xlabel('シミュレーション時間 [s]', fontsize=FONT_SIZE_LABEL, fontweight='bold', color='black')
     ax.tick_params(axis='x', labelsize=FONT_SIZE_TICK, direction='in', colors='black')
     x_limit = x_max if x_max is not None else x_data_max
     ax.set_xlim(0, x_limit)
@@ -240,11 +234,11 @@ def plot_comparison(all_data, log_scale, x_max, x_interval, y_min, y_max, y_inte
         ax.yaxis.set_major_locator(ticker.LogLocator(base=10.0, subs=(1.0,), numticks=20))
         ax.yaxis.set_minor_locator(ticker.LogLocator(base=10.0, subs=np.arange(2, 10) * 0.1, numticks=100))
         ax.yaxis.set_minor_formatter(ticker.NullFormatter())
-        ax.set_ylabel('待機UAV数 (対数スケール)',
-                      fontsize=FONT_SIZE_LABEL, fontweight='bold', color='black')
+        ax.set_ylabel('待機UAV数',
+                      fontsize=FONT_SIZE_LABEL_Y, fontweight='bold', color='black')
     else:
         ax.set_ylabel('待機UAV数',
-                      fontsize=FONT_SIZE_LABEL, fontweight='bold', color='black')
+                      fontsize=FONT_SIZE_LABEL_Y, fontweight='bold', color='black')
         if y_max is not None:
             ax.set_ylim(0, y_max)
             if y_interval is not None:
