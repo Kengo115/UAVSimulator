@@ -60,6 +60,9 @@ output/
 .sim_*.pid
 .debug.pid
 
+### Benchmark Results ###
+src/bench/
+
 ### TeX ###
 tex/
 

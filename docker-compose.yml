@@ -1,12 +1,9 @@
-version: '3.8'
-
 services:
   # Redis service for UAV state management and job queue
   redis:
     image: redis:7.2-alpine
-    container_name: uav-simulator-redis
     ports:
-      - "6379:6379"
+      - "${REDIS_EXTERNAL_PORT:-6379}:6379"
     command: >
       redis-server
       --appendonly yes
@@ -18,7 +15,6 @@ services:
       --save 60 10000
     volumes:
       - redis-data:/data
-      - ./redis.conf:/usr/local/etc/redis/redis.conf:ro
     networks:
       - uav-network
     restart: unless-stopped
@@ -31,15 +27,58 @@ services:
   # Redis Commander: Web UI for Redis management (optional, for development)
   redis-commander:
     image: rediscommander/redis-commander:latest
-    container_name: uav-redis-commander
     environment:
       - REDIS_HOSTS=local:redis:6379
     ports:
-      - "8081:8081"
+      - "${COMMANDER_PORT:-8081}:8081"
     networks:
       - uav-network
     depends_on:
       - redis
+    restart: unless-stopped
+
+  # Operator: Main simulation controller (CUI)
+  operator:
+    build:
+      context: .
+      dockerfile: operator/Dockerfile
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - RESULT_DIR=/app/result
+      - LOG_DIR=/app/log
+      - CONTAINER_MODE=true
+    volumes:
+      - ${HOST_RESULT_DIR:-./src/result/sim_1}:/app/result
+      - ${HOST_LOG_DIR:-./src/log/sim_1}:/app/log
+      - ./config:/app/config
+    networks:
+      - uav-network
+    depends_on:
+      redis:
+        condition: service_healthy
+    stdin_open: true
+    tty: true
+
+  # Network Manager: FlightScheduler + AsyncUAVWorker×4 (1コンテナ内スレッド)
+  network-manager:
+    build:
+      context: .
+      dockerfile: network-manager/Dockerfile
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - WORKER_COUNT=4
+      - RESULT_DIR=/app/result
+      - LOG_DIR=/app/log
+    volumes:
+      - ${HOST_RESULT_DIR:-./src/result/sim_1}:/app/result
+      - ${HOST_LOG_DIR:-./src/log/sim_1}:/app/log
+    networks:
+      - uav-network
+    depends_on:
+      redis:
+        condition: service_healthy
     restart: unless-stopped
 
 networks:

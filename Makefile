@@ -10,7 +10,9 @@
        plot-uav plot-uav-comparison \
        plot-load-ranking-comparison plot-load-cdf-comparison plot-link-load-comparison \
        plot-selection-rate-cdf plot-selection-gini plot-selection-boxplot plot-selection-top-share \
-       generate-topology plot-lag-comparison
+       generate-topology plot-lag-comparison \
+       docker-build docker-run docker-down docker-down-all docker-logs \
+       run-bench1 docker-run-bench1
 
 # =============================================================================
 # 並列シミュレーション設定
@@ -33,10 +35,10 @@ VIZ_PID_FILE := $(RESULT_DIR_SIM)/viz/server.pid
 # Dockerコンテナ管理
 # =============================================================================
 
-# Dockerコンテナを起動（SIM_ID=1のデフォルト用）
+# Dockerコンテナを起動（SIM_ID=1のデフォルト用、Redisのみ）
 up:
 	@echo "Redisコンテナを起動します..."
-	docker compose up -d
+	docker compose up -d redis redis-commander
 	@echo "✓ Redisコンテナが起動しました"
 	@echo "  Redis: http://localhost:6379"
 	@echo "  Redis Commander: http://localhost:8081"
@@ -109,9 +111,9 @@ logs:
 # SIM_ID用のRedisが起動していなければ自動起動
 ensure-redis:
 ifeq ($(SIM_ID),1)
-	@if ! docker ps --format '{{.Names}}' | grep -q "^uav-simulator-redis$$"; then \
+	@if ! docker compose ps redis --format '{{.Status}}' 2>/dev/null | grep -qi "up"; then \
 		echo "SIM_ID=1: Redisコンテナを起動します..."; \
-		docker compose up -d; \
+		docker compose up -d redis redis-commander; \
 		echo "✓ Redis起動完了 (ポート: 6379)"; \
 		sleep 1; \
 	else \
@@ -231,9 +233,10 @@ run: compile ensure-redis kill-sim
 	@echo "  結果出力先: $(RESULT_DIR_SIM)"
 	@echo "  ログ出力先: $(LOG_DIR_SIM)"
 	@echo "  JVM設定: $(JVM_OPTS)"
+	@rm -rf $(RESULT_DIR_SIM) $(LOG_DIR_SIM)
 	@mkdir -p $(RESULT_DIR_SIM) $(LOG_DIR_SIM)
 	REDIS_PORT=$(REDIS_PORT_NUM) RESULT_DIR=$(RESULT_DIR_SIM) LOG_DIR=$(LOG_DIR_SIM) SIM_ID=$(SIM_ID) \
-		MAVEN_OPTS="$(JVM_OPTS)" mvn exec:java -Dexec.mainClass="operator.BoundaryController"
+		MAVEN_OPTS="$(JVM_OPTS)" mvn exec:java -pl operator
 
 # シミュレータを実行（コンパイルなし）
 # 使用例: make run-quick SIM_ID=2
@@ -244,16 +247,18 @@ run-quick: ensure-redis kill-sim
 	@echo "  結果出力先: $(RESULT_DIR_SIM)"
 	@echo "  ログ出力先: $(LOG_DIR_SIM)"
 	@echo "  JVM設定: $(JVM_OPTS)"
+	@rm -rf $(RESULT_DIR_SIM) $(LOG_DIR_SIM)
 	@mkdir -p $(RESULT_DIR_SIM) $(LOG_DIR_SIM)
 	REDIS_PORT=$(REDIS_PORT_NUM) RESULT_DIR=$(RESULT_DIR_SIM) LOG_DIR=$(LOG_DIR_SIM) SIM_ID=$(SIM_ID) \
-		MAVEN_OPTS="$(JVM_OPTS)" mvn exec:java -Dexec.mainClass="operator.BoundaryController"
+		MAVEN_OPTS="$(JVM_OPTS)" mvn exec:java -pl operator
 
 # シミュレータを実行（メモリ制限なし、短時間テスト用）
 run-light: compile ensure-redis kill-sim
 	@echo "UAVシミュレータを起動します（軽量モード）..."
+	@rm -rf $(RESULT_DIR_SIM) $(LOG_DIR_SIM)
 	@mkdir -p $(RESULT_DIR_SIM) $(LOG_DIR_SIM)
 	REDIS_PORT=$(REDIS_PORT_NUM) RESULT_DIR=$(RESULT_DIR_SIM) LOG_DIR=$(LOG_DIR_SIM) SIM_ID=$(SIM_ID) \
-		mvn exec:java -Dexec.mainClass="operator.BoundaryController"
+		mvn exec:java -pl operator
 
 # =============================================================================
 # デバッグモード実行
@@ -279,7 +284,7 @@ run-debug: compile ensure-debug-redis
 	fi
 	@jps 2>/dev/null | awk '/BoundaryController/{print $$1}' | xargs -r kill 2>/dev/null || true
 	REDIS_PORT=$(DEBUG_REDIS_PORT) SIM_ID=1 DEBUG_MODE=true \
-		MAVEN_OPTS="$(JVM_OPTS)" mvn exec:java -Dexec.mainClass="operator.BoundaryController" & \
+		MAVEN_OPTS="$(JVM_OPTS)" mvn exec:java -pl operator & \
 	MVN_PID=$$!; \
 	echo $$MVN_PID > $(DEBUG_PID_FILE); \
 	wait $$MVN_PID; \
@@ -298,7 +303,7 @@ run-debug-quick: ensure-debug-redis
 	fi
 	@jps 2>/dev/null | awk '/BoundaryController/{print $$1}' | xargs -r kill 2>/dev/null || true
 	REDIS_PORT=$(DEBUG_REDIS_PORT) SIM_ID=1 DEBUG_MODE=true \
-		MAVEN_OPTS="$(JVM_OPTS)" mvn exec:java -Dexec.mainClass="operator.BoundaryController" & \
+		MAVEN_OPTS="$(JVM_OPTS)" mvn exec:java -pl operator & \
 	MVN_PID=$$!; \
 	echo $$MVN_PID > $(DEBUG_PID_FILE); \
 	wait $$MVN_PID; \
@@ -312,7 +317,7 @@ clean:
 # Redisデータをクリア
 redis-clear:
 	@echo "Redisデータをクリアします..."
-	docker exec uav-simulator-redis redis-cli FLUSHALL
+	docker compose exec redis redis-cli FLUSHALL
 	@echo "✓ Redisデータがクリアされました"
 
 # ヘルプ
@@ -403,6 +408,39 @@ help:
 	@echo "    make plot-congestion SIM_ID=1 Y_MAX=100 Y_INTERVAL=20"
 	@echo ""
 	@echo "-------------------------------------------------------------------------------"
+	@echo "【Dockerコンテナモード（プロセス分離）】"
+	@echo "-------------------------------------------------------------------------------"
+	@echo "  make docker-run SIM_ID=N       コンテナモードでシミュレーション実行"
+	@echo "  make docker-build              全Dockerイメージをビルド"
+	@echo "  make docker-down SIM_ID=N      SIM_ID=N のコンテナを停止"
+	@echo "  make docker-down-all           全SIM_IDのコンテナを停止"
+	@echo "  make docker-logs SIM_ID=N      SIM_ID=N のログを表示"
+	@echo ""
+	@echo "  並列実行:"
+	@echo "    ターミナル1: make docker-run SIM_ID=1"
+	@echo "    ターミナル2: make docker-run SIM_ID=2"
+	@echo ""
+	@echo "  各SIM_IDのリソース割り当て:"
+	@echo "    SIM_ID  Redisポート  Commander      結果出力先"
+	@echo "    ------  ----------  ------------   ----------------------"
+	@echo "    1       6379        localhost:8081  src/result/sim_1/"
+	@echo "    2       6380        localhost:8082  src/result/sim_2/"
+	@echo "    N       6378+N      localhost:808N  src/result/sim_N/"
+	@echo ""
+	@echo "-------------------------------------------------------------------------------"
+	@echo "【ベンチマーク実験】"
+	@echo "-------------------------------------------------------------------------------"
+	@echo "  make run-bench1 [SIM_ID=N]"
+	@echo "    事前生成した1時間分の全イベントを処理するwall-clock時間を計測"
+	@echo "    起動後、標準入力で倍速・ワーカーモードを選択"
+	@echo ""
+	@echo "  make docker-run-bench1 [SIM_ID=N]"
+	@echo "    Docker コンテナモードでbench1を実行 (Redisモード固定)"
+	@echo "    起動後、標準入力で倍速を選択"
+	@echo ""
+	@echo "  結果CSV: src/result/sim_N/bench1_result.csv"
+	@echo ""
+	@echo "-------------------------------------------------------------------------------"
 	@echo "【管理コマンド】"
 	@echo "-------------------------------------------------------------------------------"
 	@echo "  make status       起動中のRedisコンテナを確認"
@@ -415,6 +453,7 @@ help:
 	@echo "  make down-sim SIM_ID=N  SIM_ID=N用Redisを停止"
 	@echo "  make down-debug     デバッグ用Redis(uav-redis-debug)を停止"
 	@echo "  make down-all       全シミュレータ＋全Redisを停止"
+	@echo "  make docker-down-all  全Dockerコンテナを停止"
 	@echo ""
 	@echo "-------------------------------------------------------------------------------"
 	@echo "【ディレクトリ構造】"
@@ -1220,3 +1259,134 @@ plot-lag-comparison: venv-setup
 	@mkdir -p output
 	$(PYTHON) scripts/plot_lag_comparison.py
 	@echo "✓ グラフ生成完了"
+
+# =============================================================================
+# ベンチマーク実験
+# =============================================================================
+# bench1: イベント処理スループット計測
+#   事前生成した1時間分の全イベントを処理し終えるまでのwall-clock時間を計測する。
+#   ドレイン（飛行中UAVの完了待ち）は行わない。
+#   起動後、標準入力で倍速・ワーカーモードを対話的に選択する。
+#
+# 使用例:
+#   make run-bench1 SIM_ID=1
+#   make docker-run-bench1 SIM_ID=1
+
+# bench1 ローカル実行（対話式: 倍速・ワーカーモードを標準入力で選択）
+run-bench1: compile ensure-redis kill-sim
+	@echo "=== ベンチマーク bench1 ==="
+	@echo "  SIM_ID: $(SIM_ID)"
+	@echo "  結果出力先: $(RESULT_DIR_SIM)"
+	@mkdir -p $(RESULT_DIR_SIM) $(LOG_DIR_SIM)
+	BENCH_MODE=bench1 \
+		REDIS_PORT=$(REDIS_PORT_NUM) RESULT_DIR=$(RESULT_DIR_SIM) LOG_DIR=$(LOG_DIR_SIM) SIM_ID=$(SIM_ID) \
+		MAVEN_OPTS="$(JVM_OPTS)" mvn exec:java -pl operator
+
+# bench1 Docker実行（対話式: 倍速を標準入力で選択、Redisモード固定）
+docker-run-bench1:
+	@echo "=== ベンチマーク bench1 (Docker) ==="
+	@echo "  SIM_ID: $(SIM_ID)"
+	@echo "  結果出力先: $(RESULT_DIR_SIM)"
+	@mkdir -p $(RESULT_DIR_SIM) $(LOG_DIR_SIM)
+	$(DOCKER_COMPOSE) up -d --build redis
+	@echo "Redisの起動を待機中..."
+	@sleep 3
+	$(DOCKER_COMPOSE) up -d --build network-manager
+	@echo "network-managerの起動を待機中..."
+	@sleep 2
+	@echo "ベンチマーク開始..."
+	$(DOCKER_COMPOSE) run --rm --build -e BENCH_MODE=bench1 operator
+
+# =============================================================================
+# Docker コンテナ化（プロセス分離モード）
+# =============================================================================
+# SIM_IDに基づくDockerプロジェクト設定
+# SIM_ID=1 → project: uav-sim-1, Redis外部ポート: 6379, Commander: 8081
+# SIM_ID=2 → project: uav-sim-2, Redis外部ポート: 6380, Commander: 8082
+DOCKER_PROJECT := uav-sim-$(SIM_ID)
+COMMANDER_PORT := $(shell expr 8080 + $(SIM_ID))
+
+# docker compose共通オプション（SIM_ID別プロジェクト名 + 環境変数）
+DOCKER_COMPOSE = REDIS_EXTERNAL_PORT=$(REDIS_PORT_NUM) \
+	COMMANDER_PORT=$(COMMANDER_PORT) \
+	HOST_RESULT_DIR=./$(RESULT_DIR_SIM) \
+	HOST_LOG_DIR=./$(LOG_DIR_SIM) \
+	docker compose -p $(DOCKER_PROJECT)
+
+# 全Dockerイメージをビルド
+docker-build:
+	@echo "全Dockerイメージをビルドします..."
+	$(DOCKER_COMPOSE) build
+	@echo "✓ 全イメージビルド完了"
+
+# コンテナモードで起動（Redis → ワーカー → operator）
+# operatorはインタラクティブCUIモード
+# 初回は自動でイメージをビルドする（--build）
+# 使用例: make docker-run SIM_ID=2
+docker-run:
+	@echo "コンテナモードで起動します..."
+	@echo "  SIM_ID: $(SIM_ID)"
+	@echo "  Redisポート: $(REDIS_PORT_NUM)"
+	@echo "  Commander: http://localhost:$(COMMANDER_PORT)"
+	@echo "  結果出力先: $(RESULT_DIR_SIM)"
+	@echo "  ログ出力先: $(LOG_DIR_SIM)"
+	@rm -rf $(RESULT_DIR_SIM) $(LOG_DIR_SIM)
+	@mkdir -p $(RESULT_DIR_SIM) $(LOG_DIR_SIM)
+	$(DOCKER_COMPOSE) up -d --build redis
+	@echo "Redisの起動を待機中..."
+	@sleep 3
+	$(DOCKER_COMPOSE) up -d --build network-manager
+	@echo "network-managerの起動を待機中..."
+	@sleep 2
+	@echo "operatorを起動します (Ctrl+C で停止)..."
+	$(DOCKER_COMPOSE) run --rm --build operator
+
+# 全コンテナを停止・削除
+# 使用例: make docker-down SIM_ID=2
+docker-down:
+	@echo "SIM_ID=$(SIM_ID) のコンテナを停止します..."
+	$(DOCKER_COMPOSE) down
+	@echo "✓ 全コンテナ停止完了"
+
+# 全SIM_IDのDockerコンテナを停止
+docker-down-all:
+	@echo "全DockerシミュレーションのコンテナとRedisを停止します..."
+	@for project in $$(docker compose ls --format json 2>/dev/null | python3 -c "import sys,json; [print(p['Name']) for p in json.load(sys.stdin) if p['Name'].startswith('uav-sim-')]" 2>/dev/null); do \
+		echo "  $$project を停止..."; \
+		docker compose -p $$project down; \
+	done
+	@echo "✓ 全Dockerコンテナ停止完了"
+
+# 全コンテナのログを表示
+# 使用例: make docker-logs SIM_ID=2
+docker-logs:
+	$(DOCKER_COMPOSE) logs -f
+
+# =============================================================================
+# bench1 自動実験（3スクリプト: Redis / Mem_poll / Mem_event）
+# =============================================================================
+BENCH1_DIR := src/bench
+
+# 全 bench1 スクリプトを停止
+bench1-stop:
+	@echo "bench1 自動実験を停止します..."
+	@# 1. PIDファイル経由でスクリプトを停止
+	@for name in redis mem_poll mem_event; do \
+		pidfile="$(BENCH1_DIR)/.bench1_$${name}.pid"; \
+		if [ -f "$$pidfile" ]; then \
+			PID=$$(cat "$$pidfile"); \
+			echo "  [$$name] PID $$PID を停止..."; \
+			kill $$PID 2>/dev/null || true; \
+			rm -f "$$pidfile"; \
+		fi; \
+	done
+	@sleep 1
+	@# 2. uav-sim- プロジェクトの全 Docker コンテナを強制停止
+	@for cid in $$(docker ps -q --filter "name=uav-sim-" 2>/dev/null); do \
+		echo "  Docker container $$cid を停止..."; \
+		docker kill $$cid 2>/dev/null || true; \
+	done
+	@docker rm $$(docker ps -aq --filter "name=uav-sim-" 2>/dev/null) 2>/dev/null || true
+	@# 3. bench1 関連の JVM プロセスを停止（mvn exec:java 経由の Launcher プロセス）
+	@ps -eo pid,args 2>/dev/null | awk '/mvn.*exec:java.*-pl operator/ && !/awk/{print $$1}' | xargs -r kill 2>/dev/null || true
+	@echo "✓ bench1 停止完了"

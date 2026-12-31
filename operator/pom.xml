@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0
+         http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.uav.simulator</groupId>
+        <artifactId>uav-simulator-parent</artifactId>
+        <version>1.0.0</version>
+    </parent>
+
+    <artifactId>uav-operator</artifactId>
+    <packaging>jar</packaging>
+    <name>UAV Operator</name>
+
+    <dependencies>
+        <dependency>
+            <groupId>com.uav.simulator</groupId>
+            <artifactId>uav-common</artifactId>
+        </dependency>
+        <!-- network-manager: operator本体コードはRedis経由で通信するため実行時依存なし。
+             テストコード(test/)がnetwork_managerクラスを直接参照しているため残す。
+             コンテナ化ではoperator JARにnetwork-managerは含まれない。 -->
+        <dependency>
+            <groupId>com.uav.simulator</groupId>
+            <artifactId>uav-network-manager</artifactId>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <configuration>
+                    <archive>
+                        <manifest>
+                            <mainClass>operator.BoundaryController</mainClass>
+                        </manifest>
+                    </archive>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>exec-maven-plugin</artifactId>
+                <configuration>
+                    <mainClass>operator.BoundaryController</mainClass>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>
